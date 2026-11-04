@@ -154,6 +154,7 @@ only apply to model-based methods such as `draft_model`, `mtp`, `eagle3`, and
 | `method` | `string` | `None` | Speculation method. Common values include `draft_model`, `ngram`, `suffix`, `mtp`, `eagle3`, and `dflash`. If omitted, vLLM infers the method from the provided configuration when possible. |
 | `model` | `string` | `None` | Draft model, EAGLE head, or auxiliary model identifier. For `ngram`, `ngram_gpu`, `suffix`, and `mtp`, this can often be omitted. |
 | `num_speculative_tokens` | `integer > 0` | `None` | Number of speculative tokens to propose per step. Required for methods that do not infer it from model metadata. |
+| `expert_budget` | `integer` | `None` | Approximate MoE-Spec substitution during target verification, independently per sequence and layer. Requires native MTP on CUDA with Model Runner V2; see [expert budgeting](mtp.md#moe-spec-expert-budgeting). |
 | `draft_tensor_parallel_size` | `integer >= 1` | `None` | Tensor parallel size for the draft model. |
 | `max_model_len` | `integer >= 1` | `None` | Maximum context length for the draft model. A draft limit below the target's may also lower the engine's `max_model_len`. |
 | `parallel_drafting` | `boolean` | `false` | Enable parallel draft token generation. Only compatible with EAGLE and draft-model methods. |
@@ -273,8 +274,10 @@ speculative decoding, breaking down the guarantees into three key areas:
    in [Accelerating Large Language Model Decoding with Speculative Sampling](https://arxiv.org/pdf/2302.01318)
 
     !!! warning
-        These guarantees apply to the standard rejection sampler. FLy
-        deliberately relaxes verification and is not distribution preserving.
+        These guarantees apply to the standard rejection sampler with an
+        unchanged target model. FLy deliberately relaxes verification, and
+        [MoE-Spec expert budgeting](mtp.md#moe-spec-expert-budgeting) approximates
+        the target's routing. Neither preserves the original distribution.
 
 2. **Algorithmic Losslessness**
    \- vLLM’s implementation of speculative decoding is algorithmically validated to be lossless. Key validation tests include:

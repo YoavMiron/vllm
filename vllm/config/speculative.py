@@ -451,6 +451,13 @@ class SpeculativeConfig:
     num_speculative_tokens: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """The number of speculative tokens, if provided. It will default to the
     number in the draft model config if present, otherwise, it is required."""
+    expert_budget: int | None = Field(default=None, strict=True, ge=1)
+    """Maximum routed experts per sequence and MoE layer during target
+    verification, using MoE-Spec substitution. Requires native MTP, Model
+    Runner V2, and CUDA. Must lie between the model's per-token top-k and
+    routed expert count (inclusive); the full count leaves routing unchanged.
+    Prefill and drafting are unchanged. A smaller budget approximates the
+    target distribution, so speculative decoding is no longer lossless."""
     model: str | None = None
     """The name of the draft model, eagle head, or additional weights, if
     provided."""
@@ -739,6 +746,7 @@ class SpeculativeConfig:
         # they return intermediate hidden states in addition to the final hidden state.
         uses_aux_hidden_states = self.uses_aux_hidden_states
         factors.append(uses_aux_hidden_states)
+        factors.append(self.expert_budget)
 
         if self.draft_model_config is not None:
             factors.append(self.draft_model_config.compute_hash())
@@ -1589,10 +1597,25 @@ class SpeculativeConfig:
         Only non-None fields override, so an unset field keeps whatever the
         target resolved.
         """
+        if self.expert_budget is not None:
+            vllm_config = copy.copy(vllm_config)
+            if vllm_config.speculative_config is not None:
+                vllm_config.speculative_config = copy.copy(
+                    vllm_config.speculative_config
+                )
+                vllm_config.speculative_config.expert_budget = None
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self, src)) is not None:
-                sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
-                vllm_config = replace(vllm_config, **{config_name: sub_config})
+                if self.expert_budget is None:
+                    sub_config = replace(
+                        getattr(vllm_config, config_name), **{dst: value}
+                    )
+                    vllm_config = replace(vllm_config, **{config_name: sub_config})
+                else:
+                    # Preserve resolved state while disabling target budgeting.
+                    sub_config = copy.copy(getattr(vllm_config, config_name))
+                    setattr(sub_config, dst, value)
+                    setattr(vllm_config, config_name, sub_config)
         return vllm_config
 
     @field_validator("method")
@@ -1619,6 +1642,20 @@ class SpeculativeConfig:
 
     @model_validator(mode="after")
     def _verify_args(self) -> Self:
+        if self.expert_budget is not None:
+            if self.method != "mtp" or self.custom_method is not None:
+                raise ValueError("expert_budget requires native MTP (method='mtp').")
+            target = self.target_model_config
+            if target is None or target.get_num_experts() == 0:
+                raise ValueError("expert_budget requires a target with routed experts.")
+            top_k = target.get_num_experts_per_tok()
+            num_experts = target.get_num_experts()
+            if top_k <= 0 or not top_k <= self.expert_budget <= num_experts:
+                raise ValueError(
+                    f"expert_budget must be between the model's per-token top-k "
+                    f"({top_k}) and routed expert count ({num_experts}), inclusive."
+                )
+
         if self.tensor_parallel_size is not None:
             raise ValueError(
                 "'tensor_parallel_size' is not a valid argument in the "

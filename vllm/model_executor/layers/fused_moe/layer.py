@@ -266,6 +266,19 @@ def FusedMoEFactory(
     expert_substitution = make_expert_substitution(
         vllm_config.model_config, layer_name, num_experts, hidden_size, params_dtype
     )
+    if (
+        vllm_config.speculative_config is not None
+        and vllm_config.speculative_config.expert_budget is not None
+        and (
+            expert_substitution is not None
+            or is_sequence_parallel
+            or router is not None
+        )
+    ):
+        raise ValueError(
+            "expert_budget does not support static expert substitution, "
+            "sequence-parallel MoE, or a custom router"
+        )
     if expert_substitution is not None:
         # Route over all logical experts but allocate only the retained ones.
         global_num_experts -= len(expert_substitution.substituted_expert_ids)

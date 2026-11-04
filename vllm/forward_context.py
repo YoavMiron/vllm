@@ -138,6 +138,14 @@ class DPMetadata:
 
 
 @dataclass
+class ExpertBudgetMetadata:
+    """Per-request verification spans in the flattened target-model inputs."""
+
+    starts: torch.Tensor
+    lengths: torch.Tensor
+
+
+@dataclass
 class ForwardContext:
     # copy from vllm_config.compilation_config.static_forward_context
     no_compile_layers: dict[str, Any]
@@ -163,6 +171,9 @@ class ForwardContext:
     # tokens. Consumers can use it to skip work for padded tokens. None when
     # the producer does not set it.
     is_padding: torch.Tensor | None = None
+
+    # Persistent GPU buffers; zero lengths disable budgeting for a request.
+    expert_budget_metadata: ExpertBudgetMetadata | None = None
 
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
@@ -238,6 +249,7 @@ def create_forward_context(
     additional_kwargs: dict[str, Any] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    expert_budget_metadata: ExpertBudgetMetadata | None = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -256,6 +268,7 @@ def create_forward_context(
         skip_compiled=skip_compiled,
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
+        expert_budget_metadata=expert_budget_metadata,
     )
 
 
@@ -286,6 +299,7 @@ def set_forward_context(
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    expert_budget_metadata: ExpertBudgetMetadata | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -353,6 +367,7 @@ def set_forward_context(
         additional_kwargs,
         skip_compiled,
         is_padding=is_padding,
+        expert_budget_metadata=expert_budget_metadata,
     )
 
     try:

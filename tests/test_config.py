@@ -2495,6 +2495,216 @@ def test_draft_parallel_config_preserves_ep_without_model(
     assert target_parallel_config.enable_expert_parallel is target_ep
 
 
+@pytest.fixture
+def expert_budget_model_config(tmp_path: Path) -> ModelConfig:
+    from transformers import Qwen3_5MoeTextConfig
+
+    Qwen3_5MoeTextConfig(
+        architectures=["Qwen3_5MoeForCausalLM"],
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        num_experts=256,
+        num_experts_per_tok=8,
+        vocab_size=128,
+        mtp_num_hidden_layers=1,
+    ).save_pretrained(tmp_path)
+    return ModelConfig(
+        model=str(tmp_path),
+        tokenizer_mode="skip",
+        max_model_len=1024,
+        enforce_eager=True,
+    )
+
+
+@pytest.mark.parametrize("budget", [None, 8, 32, 256])
+def test_expert_budget_accepts_model_bounds(expert_budget_model_config, budget):
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=7,
+        expert_budget=budget,
+        target_model_config=expert_budget_model_config,
+        target_parallel_config=ParallelConfig(),
+    )
+    assert spec.expert_budget == budget
+
+
+@pytest.mark.parametrize("budget", [-1, 0, 7, 257, True, 32.0, "32"])
+def test_expert_budget_rejects_invalid_values(expert_budget_model_config, budget):
+    """Budgets must be integers within the target's actual routing bounds."""
+    with pytest.raises(ValidationError, match="expert_budget"):
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=7,
+            expert_budget=budget,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+        )
+
+
+def test_expert_budget_requires_mtp():
+    with pytest.raises(ValueError, match="expert_budget requires native MTP"):
+        SpeculativeConfig(method="ngram", num_speculative_tokens=3, expert_budget=8)
+
+
+def test_expert_budget_rejects_dense_mtp(tmp_path: Path):
+    from transformers import Qwen3_5TextConfig
+
+    Qwen3_5TextConfig(
+        architectures=["Qwen3_5ForCausalLM"],
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=128,
+        mtp_num_hidden_layers=1,
+    ).save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="target with routed experts"):
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            expert_budget=8,
+            target_model_config=ModelConfig(
+                model=str(tmp_path), tokenizer_mode="skip", max_model_len=1024
+            ),
+            target_parallel_config=ParallelConfig(),
+        )
+
+
+def test_expert_budget_changes_graph_hash(expert_budget_model_config):
+    configs = [
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=7,
+            expert_budget=budget,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+        )
+        for budget in (None, 8, 32)
+    ]
+    assert len({spec.compute_hash() for spec in configs}) == len(configs)
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("draft_backend", [None, "triton"])
+def test_expert_budget_platform_and_draft_isolation(
+    expert_budget_model_config, monkeypatch, tp_size, draft_backend
+):
+    """Draft copies must preserve resolved state without inheriting the budget."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    parallel = ParallelConfig(
+        tensor_parallel_size=tp_size, distributed_executor_backend="mp"
+    )
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=7,
+        expert_budget=32,
+        moe_backend=draft_backend,
+        target_model_config=expert_budget_model_config,
+        target_parallel_config=parallel,
+    )
+    kwargs = dict(
+        model_config=expert_budget_model_config,
+        parallel_config=parallel,
+        speculative_config=spec,
+        cache_config=CacheConfig(enable_prefix_caching=False),
+    )
+    if not current_platform.is_cuda():
+        with pytest.raises(ValueError, match="expert_budget requires CUDA"):
+            VllmConfig(**kwargs)
+        return
+
+    target = VllmConfig(**kwargs)
+    target_hash = spec.compute_hash()
+    target_backend = target.kernel_config.moe_backend
+    draft = spec.apply_draft_overrides(target)
+    assert draft is not target
+    assert draft.speculative_config is not spec
+    assert draft.speculative_config.expert_budget is None
+    assert spec.expert_budget == 32
+    assert spec.compute_hash() == target_hash
+    assert target.kernel_config.moe_backend == target_backend
+    assert draft.instance_id == target.instance_id
+    assert draft.num_hash_lookahead_tokens == target.num_hash_lookahead_tokens
+    assert draft.cache_config is target.cache_config
+    assert draft.speculative_config.draft_model_config is spec.draft_model_config
+    assert draft.speculative_config.custom_method == spec.custom_method
+    assert draft.kernel_config.moe_backend == (
+        draft_backend or target.kernel_config.moe_backend
+    )
+    if draft_backend is not None:
+        assert draft.kernel_config is not target.kernel_config
+
+
+def test_expert_budget_draft_overrides_without_speculative_config(
+    expert_budget_model_config,
+):
+    """A config already stripped of speculative settings stays unbudgeted."""
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=3,
+        expert_budget=32,
+        target_model_config=expert_budget_model_config,
+        target_parallel_config=ParallelConfig(),
+    )
+    target = VllmConfig()
+    draft = spec.apply_draft_overrides(target)
+    assert draft.speculative_config is None
+    assert target.speculative_config is None
+    assert spec.expert_budget == 32
+
+
+@pytest.mark.parametrize(
+    ("parallel_options", "v2", "message"),
+    [
+        ({}, False, "Model Runner V2"),
+        ({"enable_expert_parallel": True}, True, "tensor parallelism only"),
+        ({"data_parallel_size": 2}, True, "tensor parallelism only"),
+        ({"pipeline_parallel_size": 2}, True, "tensor parallelism only"),
+        ({"prefill_context_parallel_size": 2}, True, "tensor parallelism only"),
+        (
+            {"tensor_parallel_size": 2, "decode_context_parallel_size": 2},
+            True,
+            "tensor parallelism only",
+        ),
+        ({"ubatch_size": 2}, True, "tensor parallelism only"),
+        ({"enable_dbo": True}, True, "tensor parallelism only"),
+    ],
+)
+def test_expert_budget_rejects_unsupported_execution(
+    expert_budget_model_config, monkeypatch, parallel_options, v2, message
+):
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", str(int(v2)))
+    parallel = ParallelConfig(distributed_executor_backend="mp", **parallel_options)
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=3,
+        expert_budget=32,
+        target_model_config=expert_budget_model_config,
+        target_parallel_config=parallel,
+    )
+    if not current_platform.is_cuda():
+        message = "expert_budget requires CUDA"
+    with pytest.raises(ValueError, match=message):
+        VllmConfig(
+            model_config=expert_budget_model_config,
+            parallel_config=parallel,
+            speculative_config=spec,
+            cache_config=CacheConfig(enable_prefix_caching=False),
+        )
+
+
 @pytest.mark.parametrize(
     ("method", "parallel_drafting", "expected_slots"),
     [

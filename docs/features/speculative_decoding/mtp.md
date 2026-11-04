@@ -83,3 +83,52 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   per lm_head weight, e.g. 0.6 or 0.35 GiB for a 248k x 2560 head; it is
   counted in the model weights, so with `--kv-cache-memory-bytes` leave room
   for it.
+
+## MoE-Spec expert budgeting
+
+The optional `expert_budget` setting implements the substitution method from
+[MoE-Spec](https://arxiv.org/abs/2602.16052) during **target verification only**.
+It supports native MTP on CUDA with Model Runner V2 and ordinary tensor
+parallelism. Initial functional validation targets the unquantized BF16
+`Qwen/Qwen3.5-35B-A3B` checkpoint.
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.5-35B-A3B \
+    --dtype bfloat16 \
+    --tensor-parallel-size 2 \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":7,"expert_budget":32}'
+```
+
+For each sequence at each routed MoE layer, vLLM sums FP32 softmax router
+probabilities across the verification root and valid draft tokens. The
+highest-scoring `expert_budget` experts form that sequence's shortlist. Each
+token then selects its usual number of experts within its shortlist, using
+their original probabilities and the model's selected-weight normalization.
+Ties prefer the lower expert ID. Shared experts do not count toward the budget.
+
+Shortlists are recomputed independently for every sequence and layer, including
+when the batch contains multiple sequences. The union of experts used by the
+whole batch may therefore exceed the configured budget. This implements
+substitution only, without truncation, static rankings, depth weighting, or
+root protection.
+
+Prefill, resumed prefill, ordinary decode, and MTP draft execution retain their
+normal routing. Invalid draft slots and CUDA graph padding do not contribute
+to shortlists. `expert_budget` defaults to `None` (disabled) and must be an
+integer between the model's per-token top-k and its routed expert count.
+For Qwen3.5-35B-A3B this is 8 through 256; 256 uses the normal routing path.
+
+!!! warning
+    A smaller expert budget changes the target model's verification outputs.
+    The rejection sampler is unchanged, but generation no longer has the
+    lossless guarantee of ordinary speculative decoding. Accuracy, throughput,
+    and acceptance-length measurements for this option are deferred; no
+    performance or quality improvement is assumed.
+
+Expert budgeting requires MoE kernels that accept externally computed routes;
+automatic backend selection uses a compatible decomposed backend. Explicitly
+selected incompatible backends are rejected. Expert, data, pipeline, and
+context parallelism, microbatch splitting, and incompatible routing schemes
+(such as grouped or sigmoid routing) are unsupported.
+
+For development, see the [Enroot and Slurm functional validation recipe](../../contributing/expert_budget_validation.md).

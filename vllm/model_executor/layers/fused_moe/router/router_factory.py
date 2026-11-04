@@ -6,6 +6,7 @@ import torch
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
@@ -17,6 +18,9 @@ from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_r
 from vllm.model_executor.layers.fused_moe.router.cpu_router import CPURouter
 from vllm.model_executor.layers.fused_moe.router.custom_routing_router import (
     CustomRoutingRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.expert_budget_router import (
+    ExpertBudgetRouter,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
@@ -70,7 +74,8 @@ def create_fused_moe_router(
     """Factory function to create the appropriate FusedMoERouter subclass based on
     the provided parameters.
 
-    The selection logic follows this priority order:
+    Expert budgeting takes precedence and requires ordinary softmax routing.
+    Otherwise, the selection logic follows this priority order:
     1. ZeroExpertRouter - if zero_expert_type is not None
     2. CPURouter - on CPU, before scheme-specific routers
     3. GroupedTopKRouter - if use_grouped_topk is True and the grouped routing
@@ -123,6 +128,46 @@ def create_fused_moe_router(
         An instance of the appropriate FusedMoERouter subclass
 
     """
+    vllm_config = get_current_vllm_config_or_none()
+    speculative_config = (
+        vllm_config.speculative_config if vllm_config is not None else None
+    )
+    expert_budget = (
+        speculative_config.expert_budget if speculative_config is not None else None
+    )
+    if expert_budget is not None:
+        if not top_k <= expert_budget <= global_num_experts:
+            raise ValueError(
+                "expert_budget must be between the layer's top_k "
+                f"({top_k}) and number of experts ({global_num_experts})"
+            )
+        if (
+            not current_platform.is_cuda()
+            or use_grouped_topk
+            or scoring_func != "softmax"
+            or custom_routing_function is not None
+            or e_score_correction_bias is not None
+            or hash_indices_table is not None
+            or zero_expert_type is not None
+            or num_fused_shared_experts != 0
+            or routed_scaling_factor != 1.0
+            or eplb_state is not None
+            or bias_vl is not None
+            or envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY != ""
+        ):
+            raise ValueError(
+                "expert_budget requires ordinary CUDA softmax routing without "
+                "grouping, custom routing, score bias, hash routing, zero experts, "
+                "fused shared experts, routed scaling, EPLB, or routing simulation"
+            )
+        if expert_budget < global_num_experts:
+            return ExpertBudgetRouter(
+                top_k=top_k,
+                global_num_experts=global_num_experts,
+                expert_budget=expert_budget,
+                renormalize=renormalize,
+            )
+
     router: FusedMoERouter | None = None
     if zero_expert_type is not None:
         assert num_logical_experts is not None, (

@@ -4,6 +4,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from safetensors import safe_open
@@ -13,6 +14,7 @@ from tests.models.utils import check_logprobs_close
 from tests.utils import single_gpu_only
 from vllm import SamplingParams, TokensPrompt
 from vllm.model_executor.model_loader.weight_utils import download_weights_from_hf
+from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Vector
 
@@ -23,6 +25,94 @@ from ...utils import (
     get_test_prompts,
 )
 from .._correctness import check_mtp_correctness
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "graphs"])
+def test_mtp_expert_budget_preserves_prefill(
+    monkeypatch: pytest.MonkeyPatch, vllm_runner, tp_size: int, enforce_eager: bool
+):
+    """Real MoE routing changes only after prefill; a full budget is a no-op."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    prompts = [
+        "The capital of France is",
+        "Write a Python function that adds two integers:\n",
+        "Explain why the sky looks blue in one sentence:",
+    ]
+    sampling = SamplingParams(
+        temperature=0, max_tokens=8, ignore_eos=True, logprobs=5, seed=0
+    )
+    results = {}
+    for budget in (None, 256, 8):
+        with vllm_runner(
+            "Qwen/Qwen3.5-35B-A3B",
+            dtype="bfloat16",
+            tensor_parallel_size=tp_size,
+            enforce_eager=enforce_eager,
+            compilation_config={
+                "cudagraph_capture_sizes": [1, 2, 3, 4, 8, 12],
+            },
+            max_model_len=1024,
+            max_num_batched_tokens=512,
+            max_num_seqs=3,
+            block_size=None,
+            enable_chunked_prefill=True,
+            gpu_memory_utilization=0.95,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+            enable_prefix_caching=True,
+            enable_return_routed_experts=True,
+            enable_flashinfer_autotune=False,
+            moe_backend="triton",
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": 3,
+                "expert_budget": budget,
+            },
+        ) as runner:
+            outputs = []
+            for wave in (prompts[:1], prompts[::-1]):
+                # Admit each batch together so comparisons use the same shapes.
+                runner.llm.sleep(level=0, mode="keep")
+                try:
+                    runner.llm.enqueue(wave, sampling, use_tqdm=False)
+                finally:
+                    runner.llm.wake_up(tags=["scheduling"])
+                outputs += runner.llm.wait_for_completion(
+                    output_type=RequestOutput, use_tqdm=False
+                )
+            results[budget] = outputs
+
+    changed_verification_route = False
+    for baseline, full, budgeted in zip(results[None], results[256], results[8]):
+        ref = baseline.outputs[0]
+        full_output = full.outputs[0]
+        limited = budgeted.outputs[0]
+        prompt_len = len(baseline.prompt_token_ids)
+        assert (
+            len(ref.token_ids) == len(full_output.token_ids) == len(limited.token_ids)
+        )
+        assert len(ref.token_ids) == sampling.max_tokens
+        check_logprobs_close(
+            outputs_0_lst=[(ref.token_ids, ref.text, ref.logprobs)],
+            outputs_1_lst=[
+                (full_output.token_ids, full_output.text, full_output.logprobs)
+            ],
+            name_0="ordinary_mtp",
+            name_1="full_expert_budget",
+            always_check_logprobs=True,
+        )
+        assert ref.routed_experts is not None
+        assert full_output.routed_experts is not None
+        assert limited.routed_experts is not None
+        np.testing.assert_array_equal(ref.routed_experts, full_output.routed_experts)
+        np.testing.assert_array_equal(
+            ref.routed_experts[:prompt_len], limited.routed_experts[:prompt_len]
+        )
+        assert ref.token_ids[0] == limited.token_ids[0]
+        changed_verification_route |= not np.array_equal(
+            ref.routed_experts[prompt_len], limited.routed_experts[prompt_len]
+        )
+    assert changed_verification_route, "Budgeting did not change verification routing"
 
 
 def _add_random_mtp_module(model_name: str, path: Path) -> Path:

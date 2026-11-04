@@ -1634,6 +1634,7 @@ class VllmConfig:
             self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
             return
 
+        self._verify_expert_budget()
         self._resolve_mm_encoder_only()
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
@@ -3323,6 +3324,29 @@ class VllmConfig:
             return
 
         mm_config.validate_mm_processor_device(self.ec_transfer_config)
+
+    def _verify_expert_budget(self) -> None:
+        spec = self.speculative_config
+        if spec is None or spec.expert_budget is None:
+            return
+
+        if not current_platform.is_cuda():
+            raise ValueError("expert_budget requires CUDA.")
+        if not self.use_v2_model_runner:
+            raise ValueError("expert_budget requires Model Runner V2.")
+        parallel = self.parallel_config
+        if (
+            parallel.enable_expert_parallel
+            or parallel.data_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.use_ubatching
+        ):
+            raise ValueError(
+                "expert_budget supports tensor parallelism only; disable expert, "
+                "data, pipeline, and context parallelism and microbatching."
+            )
 
     def _limit_max_model_len_to_draft(self) -> None:
         """Lower max_model_len to the draft model's when the V2 model runner

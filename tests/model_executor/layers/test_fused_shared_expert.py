@@ -1259,6 +1259,7 @@ def _build_mtp_model(
         draft_model_config["hf_text_config"] = config
     speculative_config: dict[str, object] = {
         "draft_model_config": SimpleNamespace(**draft_model_config),
+        "expert_budget": None,
         "method": "mtp",
         "speculator_config": SimpleNamespace(speculator_class="MTP"),
         "parallel_drafting": False,

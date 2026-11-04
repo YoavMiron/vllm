@@ -249,7 +249,7 @@ steps:
     - vllm/config/speculative.py
     - tests/v1/e2e/spec_decode/
   commands:
-    - pytest -v -s v1/e2e/spec_decode/mtp/qwen3_5/
+    - pytest -v -s v1/e2e/spec_decode/mtp/qwen3_5/ -k 'not expert_budget'
   mirror:
     amd:
       automatic_shard: true
@@ -272,6 +272,25 @@ steps:
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
 
+- label: ":nvidia: (H100) MoE-Spec Qwen3.5 Functional"
+  key: spec-decode-expert-budget
+  automatic_shard: true
+  timeout_in_minutes: 60
+  device: h100
+  num_devices: 2
+  source_file_dependencies:
+    - vllm/config/
+    - vllm/forward_context.py
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/model_executor/models/qwen3_next.py
+    - vllm/model_executor/models/qwen3_5.py
+    - vllm/model_executor/models/qwen3_5_mtp.py
+    - vllm/models/qwen3_5/
+    - vllm/v1/worker/gpu/
+    - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
+  commands:
+    - pytest -v -s v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py -k expert_budget
+
 - label: ":nvidia: (B200) [Nightly] Spec Decode Speculators + MTP"
   key: spec-decode-speculators-mtp-nightly-b200
   automatic_shard: true
@@ -285,7 +304,7 @@ steps:
     - tests/v1/e2e/spec_decode/
   commands:
     - pytest -v -s v1/e2e/spec_decode/speculators/
-    - pytest -v -s v1/e2e/spec_decode/mtp/
+    - pytest -v -s v1/e2e/spec_decode/mtp/ -k 'not expert_budget'
   mirror:
     amd:
       label: ":amd: (MI355) Spec Decode Speculators + MTP Nightly"

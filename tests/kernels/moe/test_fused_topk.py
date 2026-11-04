@@ -8,10 +8,21 @@ Run `pytest tests/kernels/moe/test_fused_topk.py`.
 import pytest
 import torch
 
+from vllm.forward_context import (
+    ExpertBudgetMetadata,
+    ForwardContext,
+    override_forward_context,
+)
+from vllm.model_executor.layers.fused_moe.router.expert_budget_router import (
+    ExpertBudgetRouter,
+)
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
-from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+    FusedTopKRouter,
+    fused_topk,
+)
 from vllm.platforms import current_platform
 
 
@@ -275,3 +286,170 @@ def test_fused_topk_bias_nan_inf_clamp(
             f"Row {row} has non-finite weights {topk_weights[row].tolist()} "
             f"(bad_value={bad_value}, scoring_func={scoring_func})"
         )
+
+
+def _budget_context(starts: list[int], lengths: list[int]) -> ForwardContext:
+    return ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        expert_budget_metadata=ExpertBudgetMetadata(
+            starts=torch.tensor(starts, dtype=torch.int32, device="cuda"),
+            lengths=torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+        ),
+    )
+
+
+def _budget_reference(logits, weights, ids, ranges, budget, renormalize):
+    weights, ids = weights.clone(), ids.clone()
+    if budget == logits.shape[-1]:
+        return weights, ids
+    for start, length in ranges:
+        if length == 0:
+            continue
+        probabilities = logits[start : start + length].float().softmax(-1)
+        probabilities = probabilities.nan_to_num(0.0, 0.0, 0.0)
+        shortlist = probabilities.sum(0).argsort(descending=True, stable=True)[:budget]
+        scores = torch.full_like(probabilities, -float("inf"))
+        scores[:, shortlist] = probabilities[:, shortlist]
+        selected = scores.argsort(descending=True, stable=True)[:, : ids.shape[-1]]
+        selected_weights = probabilities.gather(1, selected)
+        if renormalize:
+            denominator = selected_weights.sum(-1, keepdim=True)
+            selected_weights /= torch.where(denominator > 0, denominator, 1.0)
+        weights[start : start + length] = selected_weights
+        ids[start : start + length] = selected
+    return weights, ids
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("ranges", [[(0, 7)], [(3, 3), (8, 5), (15, 2), (0, 0)]])
+@pytest.mark.parametrize(
+    "num_experts,topk,budget", [(16, 4, 4), (16, 4, 7), (16, 4, 16), (256, 8, 32)]
+)
+@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_expert_budget_per_sequence(
+    ranges, num_experts, topk, budget, renormalize, dtype
+):
+    """Verification shares a per-sequence shortlist; other rows keep native routes."""
+    torch.manual_seed(42)
+    num_tokens = max(start + length for start, length in ranges) + 2
+    hidden = torch.empty((num_tokens, 32), device="cuda", dtype=dtype)
+    # Offset views exercise kernel pointer alignment and non-power-of-two lengths.
+    logits = torch.randn((num_tokens + 1, num_experts), device="cuda", dtype=dtype)[1:]
+    native = FusedTopKRouter(topk, num_experts, renormalize=renormalize)
+    router = ExpertBudgetRouter(topk, num_experts, budget, renormalize)
+    captured: list[torch.Tensor] = []
+    router.set_capture_fn(captured.append)
+    native_weights, native_ids = native.select_experts(hidden, logits)
+    context = _budget_context(*zip(*ranges))
+    with override_forward_context(context):
+        weights, ids = router.select_experts(hidden, logits)
+    ref_weights, ref_ids = _budget_reference(
+        logits, native_weights, native_ids, ranges, budget, renormalize
+    )
+    torch.testing.assert_close(ids, ref_ids, atol=0, rtol=0)
+    torch.testing.assert_close(weights, ref_weights, atol=1e-7, rtol=2e-6)
+    torch.testing.assert_close(captured[0], ids, atol=0, rtol=0)
+
+    untouched = torch.ones(num_tokens, dtype=torch.bool, device="cuda")
+    for start, length in ranges:
+        untouched[start : start + length] = False
+        if length == 0:
+            continue
+        assert ids[start : start + length].unique().numel() <= budget
+        with override_forward_context(_budget_context([0], [length])):
+            independent = router.select_experts(
+                hidden[start : start + length], logits[start : start + length]
+            )
+        torch.testing.assert_close(
+            weights[start : start + length], independent[0], atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            ids[start : start + length], independent[1], atol=0, rtol=0
+        )
+    torch.testing.assert_close(
+        weights[untouched], native_weights[untouched], atol=0, rtol=0
+    )
+    torch.testing.assert_close(ids[untouched], native_ids[untouched], atol=0, rtol=0)
+    assert router.supports_monolithic_kernels == (budget == num_experts)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_expert_budget_disjoint_sequences_and_ties():
+    """A batch can use more than B experts while each sequence still uses at most B."""
+    logits = torch.zeros((8, 16), device="cuda")
+    logits[:4, :8] = 2
+    logits[4:, 8:] = 2
+    hidden = torch.empty((8, 32), device="cuda")
+    router = ExpertBudgetRouter(4, 16, 4)
+    with override_forward_context(_budget_context([0, 4], [4, 4])):
+        weights, ids = router.select_experts(hidden, logits)
+    expected_ids = torch.tensor(
+        [[0, 1, 2, 3]] * 4 + [[8, 9, 10, 11]] * 4, device="cuda"
+    )
+    torch.testing.assert_close(ids, expected_ids.to(ids.dtype), atol=0, rtol=0)
+    torch.testing.assert_close(weights, torch.full_like(weights, 0.25), atol=0, rtol=0)
+    permutation = torch.tensor([4, 5, 6, 7, 0, 1, 2, 3], device="cuda")
+    with override_forward_context(_budget_context([4, 0], [4, 4])):
+        reordered = router.select_experts(hidden, logits[permutation])
+    torch.testing.assert_close(reordered[0], weights[permutation], atol=0, rtol=0)
+    torch.testing.assert_close(reordered[1], ids[permutation], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("renormalize", [True, False])
+def test_expert_budget_extreme_logits(renormalize):
+    """Underflow and poisoned rows must not create duplicate experts or NaN weights."""
+    logits = torch.tensor(
+        [[-1000, 1000, 0, 0, 0, 0]] * 2 + [[float("nan")] * 6, [float("inf")] * 6],
+        device="cuda",
+    )
+    hidden = torch.empty((4, 32), device="cuda")
+    router = ExpertBudgetRouter(3, 6, 4, renormalize)
+    native = FusedTopKRouter(3, 6, renormalize=renormalize)
+    native_weights, native_ids = native.select_experts(hidden, logits)
+    ranges = [(0, 2), (2, 2)]
+    with override_forward_context(_budget_context(*zip(*ranges))):
+        weights, ids = router.select_experts(hidden, logits)
+    expected = _budget_reference(
+        logits, native_weights, native_ids, ranges, 4, renormalize
+    )
+    torch.testing.assert_close(weights, expected[0], atol=0, rtol=0)
+    torch.testing.assert_close(ids, expected[1], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_expert_budget_graph_replay_updates_eligibility():
+    """Capture without verification must still budget fresh ranges on replay."""
+    torch.manual_seed(7)
+    logits = torch.randn((13, 16), device="cuda")
+    hidden = torch.empty((13, 32), device="cuda")
+    router = ExpertBudgetRouter(4, 16, 5)
+    native = FusedTopKRouter(4, 16)
+    context = _budget_context([0, 0, 0], [0, 0, 0])
+    metadata = context.expert_budget_metadata
+    assert metadata is not None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), override_forward_context(context):
+        router.select_experts(hidden, logits)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), override_forward_context(context):
+        weights, ids = router.select_experts(hidden, logits)
+
+    for ranges in [[(2, 3), (7, 4), (0, 0)], [(9, 2), (0, 0), (1, 5)], [(0, 0)] * 3]:
+        fresh = _budget_context(*zip(*ranges)).expert_budget_metadata
+        assert fresh is not None
+        metadata.starts.copy_(fresh.starts)
+        metadata.lengths.copy_(fresh.lengths)
+        logits.copy_(torch.randn_like(logits))
+        graph.replay()
+        native_weights, native_ids = native.select_experts(hidden, logits)
+        expected = _budget_reference(
+            logits, native_weights, native_ids, ranges, 5, True
+        )
+        torch.testing.assert_close(weights, expected[0], atol=1e-7, rtol=2e-6)
+        torch.testing.assert_close(ids, expected[1], atol=0, rtol=0)

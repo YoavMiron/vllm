@@ -2,16 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the V2 model runner's InputBatch (vllm.v1.worker.gpu.input_batch)."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
 
 from vllm.config import VllmConfig
-from vllm.forward_context import set_forward_context
+from vllm.forward_context import ExpertBudgetMetadata, set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.worker.gpu import cp_utils
+from vllm.v1.worker.gpu.expert_budget import prepare_expert_budget_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 DEVICE = current_platform.device_type
@@ -162,3 +165,117 @@ def test_prepare_dcp_local_seq_lens_matches_reference(
         )
         assert batch.dcp_local_seq_lens is not None
         assert torch.equal(batch.dcp_local_seq_lens.cpu(), expected.to(torch.int32))
+
+
+def _expert_budget_batch(query_lens, logits_counts, start_positions, idx_mapping=None):
+    num_reqs, num_tokens = len(query_lens), sum(query_lens)
+    buffers = InputBuffers(num_reqs, num_tokens, torch.device(DEVICE))
+    batch = InputBatch.make_dummy(num_reqs, num_tokens, buffers, is_padding=False)
+    query_start_loc = torch.tensor(
+        [0, *np.cumsum(query_lens)], dtype=torch.int32, device=DEVICE
+    )
+    buffers.query_start_loc.copy_(query_start_loc)
+    for i, (length, start_pos) in enumerate(zip(query_lens, start_positions)):
+        start = sum(query_lens[:i])
+        buffers.positions[start : start + length] = torch.arange(
+            start_pos, start_pos + length, device=DEVICE
+        )
+    return replace(
+        batch,
+        cu_num_logits=torch.tensor(
+            [0, *np.cumsum(logits_counts)], dtype=torch.int32, device=DEVICE
+        ),
+        idx_mapping=torch.tensor(
+            idx_mapping if idx_mapping is not None else list(range(num_reqs)),
+            dtype=torch.int64,
+            device=DEVICE,
+        ),
+    )
+
+
+def _expert_budget_metadata(num_reqs):
+    return ExpertBudgetMetadata(
+        starts=torch.full((num_reqs,), -1, dtype=torch.int32, device=DEVICE),
+        lengths=torch.full((num_reqs,), -1, dtype=torch.int32, device=DEVICE),
+    )
+
+
+def test_expert_budget_spans_exclude_prefill_and_placeholder_drafts():
+    """Prefill, resumed prefill, and ordinary decode retain normal routing."""
+    batch = _expert_budget_batch(
+        query_lens=[5, 4, 4, 1, 4, 3],
+        logits_counts=[1, 4, 4, 1, 4, 3],
+        start_positions=[0, 20, 99, 30, 48, 40],
+        idx_mapping=[3, 1, 0, 4, 2, 5],
+    )
+    batch.input_ids[-1] = -1
+    prefill_len = torch.tensor([100, 20, 50, 5, 30, 40], device=DEVICE)
+    metadata = _expert_budget_metadata(8)
+    prepare_expert_budget_metadata(metadata, batch, prefill_len, 3)
+
+    assert metadata.starts.tolist() == [0, 5, 0, 0, 0, 18, 0, 0]
+    assert metadata.lengths.tolist() == [0, 4, 0, 0, 0, 2, 0, 0]
+
+
+@pytest.mark.parametrize("invalid_slot", [0, 1, 2, 3, None])
+def test_expert_budget_requires_root_and_contiguous_valid_drafts(invalid_slot):
+    """A valid token after an invalid slot must not rejoin the expert budget."""
+    batch = _expert_budget_batch([4], [4], [8])
+    if invalid_slot is not None:
+        batch.input_ids[invalid_slot] = -1
+    metadata = _expert_budget_metadata(2)
+    prepare_expert_budget_metadata(metadata, batch, torch.tensor([8], device=DEVICE), 3)
+    prefix = 4 if invalid_slot is None else invalid_slot
+    assert metadata.starts.tolist() == [0, 0]
+    assert metadata.lengths.tolist() == [prefix if prefix > 1 else 0, 0]
+
+
+def test_expert_budget_uses_gpu_admitted_counts_and_clears_previous_batch():
+    """GPU counts determine roots after draft reallocation and batch reordering."""
+    metadata = _expert_budget_metadata(4)
+    prefill_len = torch.tensor([10, 20], device=DEVICE)
+    batch = _expert_budget_batch([6, 4], [3, 2], [7, 20])
+    # With VLLM_MOE_SKIP_PADDING=0 this mask can retain capture's all-True state.
+    batch.is_padding.fill_(True)
+    prepare_expert_budget_metadata(metadata, batch, prefill_len, 3)
+    assert metadata.starts.tolist() == [3, 8, 0, 0]
+    assert metadata.lengths.tolist() == [3, 2, 0, 0]
+
+    # The same request moves to batch slot zero; stale CPU counts are ignored.
+    batch = _expert_budget_batch([3], [3], [24], idx_mapping=[1])
+    batch.cu_num_logits_np = np.array([0, 4], dtype=np.int32)
+    prepare_expert_budget_metadata(metadata, batch, prefill_len, 3)
+    assert metadata.starts.tolist() == [0, 0, 0, 0]
+    assert metadata.lengths.tolist() == [3, 0, 0, 0]
+
+    prepare_expert_budget_metadata(metadata, batch, prefill_len, 3, dummy_run=True)
+    assert metadata.starts.tolist() == [0, 0, 0, 0]
+    assert metadata.lengths.tolist() == [0, 0, 0, 0]
+
+
+def test_expert_budget_metadata_cudagraph_replay_changes_eligibility():
+    """A graph warmed with no eligible spans must read new GPU boundaries."""
+    metadata = _expert_budget_metadata(3)
+    batch = _expert_budget_batch([4, 4], [4, 4], [0, 0])
+    prefill_len = torch.tensor([10, 20], device=DEVICE)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        prepare_expert_budget_metadata(metadata, batch, prefill_len, 3)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        prepare_expert_budget_metadata(metadata, batch, prefill_len, 3)
+
+    batch.positions[:4].add_(10)
+    batch.positions[4:].add_(20)
+    graph.replay()
+    assert metadata.starts.tolist() == [0, 4, 0]
+    assert metadata.lengths.tolist() == [4, 4, 0]
+
+    batch.query_start_loc.copy_(torch.tensor([0, 3, 8], device=DEVICE))
+    batch.cu_num_logits.copy_(torch.tensor([0, 3, 7], device=DEVICE))
+    batch.input_ids[5] = -1
+    graph.replay()
+    assert metadata.starts.tolist() == [0, 0, 0]
+    assert metadata.lengths.tolist() == [3, 0, 0]

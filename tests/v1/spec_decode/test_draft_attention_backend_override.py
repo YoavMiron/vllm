@@ -35,6 +35,7 @@ class _CacheConfig:
 
 @dataclass
 class _SpeculativeConfig:
+    expert_budget: int | None = None
     attention_backend: str | None = None
     moe_backend: str | None = None
     kv_cache_dtype: str | None = None
