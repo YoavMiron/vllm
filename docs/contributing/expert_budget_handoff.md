@@ -1,11 +1,18 @@
 # MoE-Spec expert budgeting handoff
 
-The implementation is complete and functionally validated on
-`Qwen/Qwen3.5-35B-A3B`. Accuracy evaluation, throughput benchmarking, and
-acceptance-length (AL) measurements remain deferred. Start with the
+The deployment target is **one DGX Spark without Slurm**, using native ARM64
+Linux, its GB10 GPU, and Docker. Build the environment with the
+[Spark setup guide](expert_budget_spark.md), including the pinned ARM64 image,
+editable checkout, source-build fallback, and GPU smoke checks. The saved
+amd64 Enroot image from H100 validation is incompatible with Spark.
+
+The implementation is complete and functionally validated on H100 with
+`Qwen/Qwen3.5-35B-A3B`; it has **not yet been validated on Spark**. Accuracy
+evaluation, throughput benchmarking, and acceptance-length (AL) measurements
+remain deferred. See the
 [feature guide](../features/speculative_decoding/mtp.md#moe-spec-expert-budgeting)
-and use the [Enroot/Slurm recipe](expert_budget_validation.md) to reproduce the
-environment and tests.
+for semantics. The [Enroot/Slurm recipe](expert_budget_validation.md) records
+the earlier H100 environment; it is not the Spark setup.
 
 Feature branch: `codex/moe-spec-per-sequence` in the
 [YoavMiron/vllm fork](https://github.com/YoavMiron/vllm/tree/codex/moe-spec-per-sequence).
@@ -14,29 +21,36 @@ model downloads, and validation artifacts below are gitignored and are not pushe
 
 ## Run the feature
 
-From the checkout root inside the prepared container, this uses the validated
-TP=2 configuration:
+After completing the Spark environment checks, run this inside its container
+from `/workspace/vllm`. Start with **TP=1**, BF16, and eager execution. These
+are proposed Spark settings, not a completed Spark validation result:
 
 ```bash
-source /opt/moe-spec/.venv/bin/activate
-export HF_HOME="$PWD/.cache/moe-spec-validation/huggingface"
-export VLLM_CACHE_ROOT="$PWD/.cache/moe-spec-validation/vllm-cache"
-export TRITON_CACHE_DIR="$PWD/.cache/moe-spec-validation/triton-cache"
-export FLASHINFER_WORKSPACE_BASE="$PWD/.cache/moe-spec-validation/flashinfer"
-export XDG_CACHE_HOME="$PWD/.cache/moe-spec-validation/xdg"
-export VLLM_WORKER_MULTIPROC_METHOD=spawn
 VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.5-35B-A3B \
+    --revision 59d61f3ce65a6d9863b86d2e96597125219dc754 \
     --dtype bfloat16 \
-    --tensor-parallel-size 2 \
+    --tensor-parallel-size 1 \
     --moe-backend triton \
     --max-model-len 1024 \
     --max-num-seqs 3 \
     --max-num-batched-tokens 512 \
     --enable-chunked-prefill \
-    --gpu-memory-utilization 0.95 \
+    --gpu-memory-utilization 0.80 \
+    --kv-cache-memory-bytes 2147483648 \
+    --enforce-eager \
+    --host 0.0.0.0 --port 8000 \
     --limit-mm-per-prompt '{"image":0,"video":0}' \
     --speculative-config '{"method":"mtp","num_speculative_tokens":3,"expert_budget":8}'
 ```
+
+The Spark container publishes port 8000 on host loopback. The 2 GiB KV-cache
+allocation replaces automatic KV-cache sizing; it is not a cap on total
+process memory. Leave room for the roughly 66 GiB target/MTP weights, CPU,
+OS, and loading buffers in Spark's shared memory. A 128 GB machine is the
+starting requirement for this BF16 checkpoint. Do not enable TP=2 on a single
+Spark. Once eager functional checks pass, remove `--enforce-eager` and validate
+CUDA graphs separately. The environment guide explains how to adapt and run
+the existing TP=1 regression cases without weakening their assertions.
 
 The same `speculative_config` dictionary works with `LLM(...)`. Submit multiple
 prompts normally: each sequence receives its own shortlist at every MoE layer.
@@ -82,7 +96,7 @@ Verification metadata uses persistent GPU buffers refreshed before each target
 pass and graph replay; do not replace them with batch-wide expert counts or
 CPU-derived speculative lengths.
 
-## Completed validation
+## Completed H100 validation
 
 On November 4, 2026, **82 tests passed with no failures or skips**: 71 targeted
 configuration/router/metadata tests, seven draft-override regressions, and
@@ -110,7 +124,7 @@ admission produced identical token IDs and routes. Qwen3.5's GDN attention
 backend rejects `VLLM_BATCH_INVARIANT`; do not enable it for these tests or
 relax assertions to work around that constraint.
 
-## Resume from the saved environment
+## Historical H100 artifacts
 
 Local artifacts are under `.cache/moe-spec-validation/` and are not committed:
 
@@ -129,17 +143,11 @@ Local artifacts are under `.cache/moe-spec-validation/` and are not committed:
 - `run-functional.sh`, `setup-container.sh`, and the model/compiler caches:
   reusable scripts and downloads.
 
-There are no active validation allocations. Request a fresh allocation with
-account `coreai_nvfm_llm`; prefer `interactive`, then `batch_short`, then
-`batch` (used here, four-hour limit). Use H100s and at most two simultaneous
-nodes. Follow the [reuse instructions](expert_budget_validation.md#install-the-mounted-checkout):
-load `vllm-functional.sqsh`, mount the checkout at its original absolute path,
-and use `/opt/moe-spec/.venv/bin/python`. Every `srun` needs the account and
-`--container-writable`. A supervised `salloc ... srun ...` can run and release
-one complete test job; otherwise explicitly release your allocation afterward.
+There are no active validation allocations. These artifacts belong to the
+original cluster checkout and are not downloaded by cloning the fork. Do not
+reuse their executable environment or compiled caches on Spark. Use a fresh
+`.cache/moe-spec-spark/` and the [standalone setup](expert_budget_spark.md).
 
-The [test commands](expert_budget_validation.md#run-the-functional-tests) select
-only functional coverage. For separate real-model runs, add
-`-k 'expert_budget and eager'` or `-k 'expert_budget and graphs'`. Next work is
-the deferred accuracy, throughput, and AL evaluation, with its own explicit
-experimental design; current results establish functional behavior only.
+The next step on Spark is environment and functional validation. Record its
+results independently from H100. Accuracy, throughput, and AL evaluation remain
+deferred to a later task with an explicit experimental design.
