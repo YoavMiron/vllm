@@ -483,6 +483,7 @@ class Step5MegaMoE(nn.Module):
             scoring_func=scoring_func,
             e_score_correction_bias=e_score_correction_bias,
             routed_scaling_factor=routed_scaling_factor,
+            layer_index=self.layer_id,
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         if sequence_parallel:

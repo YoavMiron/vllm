@@ -235,6 +235,14 @@ SM121. Import success alone is insufficient. Then use the
 for a short real-model smoke run, with batches of one and three requests.
 Start eager; validate CUDA graphs afterward.
 
+The same environment supports `expert_budget_by_layer`; no additional compiled
+extension is needed. The [handoff](expert_budget_handoff.md#run-the-feature)
+includes a default-plus-overrides example. The extended real-model regression
+checks scalar budgets, equivalent uniform overrides, heterogeneous overrides,
+and overrides without a default. It also inspects target and draft routers.
+The extra engine configurations make it longer than the original scalar-only
+regression; they do not measure accuracy, throughput, or acceptance length.
+
 The existing real-model test uses H100-specific `gpu_memory_utilization=0.95`.
 Before running it on Spark, adapt only its memory settings to
 `gpu_memory_utilization=0.80` and `kv_cache_memory_bytes=2147483648`, matching
@@ -256,4 +264,4 @@ Do not enable `VLLM_BATCH_INVARIANT` for Qwen3.5's GDN backend. Investigate any
 baseline/full-budget mismatch before changing tolerances. Record the source
 commit, image ID, driver, package versions, model revision, exact arguments,
 and logs under `.cache/moe-spec-spark/`. These will be the first Spark results;
-the prior 82 passing H100 tests remain separate evidence.
+keep them separate from the H100 reports recorded in the handoff.

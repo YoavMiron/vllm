@@ -1260,6 +1260,8 @@ def _build_mtp_model(
     speculative_config: dict[str, object] = {
         "draft_model_config": SimpleNamespace(**draft_model_config),
         "expert_budget": None,
+        "has_expert_budget": False,
+        "get_expert_budget": lambda layer_index: None,
         "method": "mtp",
         "speculator_config": SimpleNamespace(speculator_class="MTP"),
         "parallel_drafting": False,

@@ -70,6 +70,7 @@ def create_fused_moe_router(
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
     skip_padding: bool = False,
+    layer_index: int | None = None,
 ) -> FusedMoERouter:
     """Factory function to create the appropriate FusedMoERouter subclass based on
     the provided parameters.
@@ -96,6 +97,7 @@ def create_fused_moe_router(
         global_num_experts: Total number of experts in the model
         renormalize: Whether to renormalize the routing weights
         routing_method_type: Optional explicit routing method type
+        layer_index: Target decoder-layer index for per-layer expert budgets
 
     Grouped topk arguments:
         use_grouped_topk: Whether to use grouped top-k routing
@@ -133,10 +135,15 @@ def create_fused_moe_router(
         vllm_config.speculative_config if vllm_config is not None else None
     )
     expert_budget = (
-        speculative_config.expert_budget if speculative_config is not None else None
+        speculative_config.get_expert_budget(layer_index)
+        if speculative_config is not None
+        else None
     )
-    if expert_budget is not None:
-        if not top_k <= expert_budget <= global_num_experts:
+    if speculative_config is not None and speculative_config.has_expert_budget:
+        if (
+            expert_budget is not None
+            and not top_k <= expert_budget <= global_num_experts
+        ):
             raise ValueError(
                 "expert_budget must be between the layer's top_k "
                 f"({top_k}) and number of experts ({global_num_experts})"
@@ -160,7 +167,7 @@ def create_fused_moe_router(
                 "grouping, custom routing, score bias, hash routing, zero experts, "
                 "fused shared experts, routed scaling, EPLB, or routing simulation"
             )
-        if expert_budget < global_num_experts:
+        if expert_budget is not None and expert_budget < global_num_experts:
             return ExpertBudgetRouter(
                 top_k=top_k,
                 global_num_experts=global_num_experts,

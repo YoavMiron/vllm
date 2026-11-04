@@ -126,6 +126,7 @@ from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.expert_budget import (
     make_expert_budget_metadata,
     prepare_expert_budget_metadata,
+    validate_expert_budget_layers,
 )
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -415,6 +416,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     vllm_config=self.vllm_config,
                     model_config=self.vllm_config.model_config,
                 )
+            validate_expert_budget_layers(self.vllm_config, self.model)
             if self.lora_config:
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device

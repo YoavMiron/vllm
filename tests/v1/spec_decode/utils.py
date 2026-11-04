@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from typing import Any
 
+from vllm.config import SpeculativeConfig
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     SpeculatorConfig,
     get_speculator_config_class,
@@ -10,6 +11,9 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
 
 
 class _FakeSpeculativeConfig(SimpleNamespace):
+    has_expert_budget = SpeculativeConfig.has_expert_budget
+    get_expert_budget = SpeculativeConfig.get_expert_budget
+
     def __getattr__(self, name: str) -> Any:
         # Like SpeculativeConfig's shortcuts to speculator config properties.
         if name != "speculator_config" and "speculator_config" in vars(self):
@@ -29,7 +33,12 @@ def fake_speculative_config(
     SpeculativeConfig's shortcuts to its properties.
     """
     spec = _FakeSpeculativeConfig(
-        **{"custom_method": None, "expert_budget": None, **fields}
+        **{
+            "custom_method": None,
+            "expert_budget": None,
+            "expert_budget_by_layer": None,
+            **fields,
+        }
     )
     if speculator_config_cls is None:
         probe = SimpleNamespace(

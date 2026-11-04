@@ -2495,37 +2495,6 @@ def test_draft_parallel_config_preserves_ep_without_model(
     assert target_parallel_config.enable_expert_parallel is target_ep
 
 
-@pytest.fixture
-def expert_budget_model_config(tmp_path: Path) -> ModelConfig:
-    from transformers import Qwen3_5MoeTextConfig
-
-    Qwen3_5MoeTextConfig(
-        architectures=["Qwen3_5MoeForCausalLM"],
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
-        shared_expert_intermediate_size=32,
-        num_hidden_layers=4,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-        linear_num_key_heads=4,
-        linear_num_value_heads=4,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
-        num_experts=256,
-        num_experts_per_tok=8,
-        vocab_size=128,
-        mtp_num_hidden_layers=1,
-    ).save_pretrained(tmp_path)
-    return ModelConfig(
-        model=str(tmp_path),
-        tokenizer_mode="skip",
-        max_model_len=1024,
-        enforce_eager=True,
-    )
-
-
 @pytest.mark.parametrize("budget", [None, 8, 32, 256])
 def test_expert_budget_accepts_model_bounds(expert_budget_model_config, budget):
     spec = SpeculativeConfig(
@@ -2551,12 +2520,18 @@ def test_expert_budget_rejects_invalid_values(expert_budget_model_config, budget
         )
 
 
-def test_expert_budget_requires_mtp():
+@pytest.mark.parametrize(
+    "budget_options", [{"expert_budget": 8}, {"expert_budget_by_layer": {0: 8}}]
+)
+def test_expert_budget_requires_mtp(budget_options):
     with pytest.raises(ValueError, match="expert_budget requires native MTP"):
-        SpeculativeConfig(method="ngram", num_speculative_tokens=3, expert_budget=8)
+        SpeculativeConfig(method="ngram", num_speculative_tokens=3, **budget_options)
 
 
-def test_expert_budget_rejects_dense_mtp(tmp_path: Path):
+@pytest.mark.parametrize(
+    "budget_options", [{"expert_budget": 8}, {"expert_budget_by_layer": {0: 8}}]
+)
+def test_expert_budget_rejects_dense_mtp(tmp_path: Path, budget_options):
     from transformers import Qwen3_5TextConfig
 
     Qwen3_5TextConfig(
@@ -2574,7 +2549,7 @@ def test_expert_budget_rejects_dense_mtp(tmp_path: Path):
         SpeculativeConfig(
             method="mtp",
             num_speculative_tokens=3,
-            expert_budget=8,
+            **budget_options,
             target_model_config=ModelConfig(
                 model=str(tmp_path), tokenizer_mode="skip", max_model_len=1024
             ),
@@ -2596,10 +2571,104 @@ def test_expert_budget_changes_graph_hash(expert_budget_model_config):
     assert len({spec.compute_hash() for spec in configs}) == len(configs)
 
 
+@pytest.mark.parametrize(
+    ("default", "overrides", "expected"),
+    [
+        (32, {0: 8, 2: 256}, [8, 32, 256, 32]),
+        (None, {"0": 8, "2": 256}, [8, None, 256, None]),
+        (None, {"03": 8}, [None, None, None, 8]),
+        (32, {}, [32, 32, 32, 32]),
+        (None, {}, [None, None, None, None]),
+    ],
+)
+def test_expert_budget_layer_overrides_resolve_defaults(
+    expert_budget_model_config, default, overrides, expected
+):
+    """JSON and Python maps resolve independently for every target layer."""
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=3,
+        expert_budget=default,
+        expert_budget_by_layer=overrides,
+        target_model_config=expert_budget_model_config,
+        target_parallel_config=ParallelConfig(),
+    )
+    assert spec.expert_budget_by_layer == (
+        {int(key): value for key, value in overrides.items()} or None
+    )
+    assert [spec.get_expert_budget(index) for index in range(4)] == expected
+    assert spec.has_expert_budget == any(value is not None for value in expected)
+    if overrides:
+        with pytest.raises(ValueError, match="resolved target layer index"):
+            spec.get_expert_budget(None)
+    else:
+        assert spec.get_expert_budget(None) == default
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {4: 8},
+        {-1: 8},
+        {True: 8},
+        {0.0: 8},
+        {"-1": 8},
+        {"1.0": 8},
+        {"+1": 8},
+        {" 1": 8},
+        {"\u0661": 8},
+        {0: 8, "0": 32},
+        {"01": 8, "1": 32},
+        {0: None},
+        {0: True},
+        {0: 8.0},
+        {0: "8"},
+        {0: -1},
+        {0: 0},
+        {0: 7},
+        {0: 257},
+        [8, 32],
+    ],
+)
+def test_expert_budget_layer_overrides_reject_invalid_values(
+    expert_budget_model_config, overrides
+):
+    with pytest.raises(ValidationError, match="expert_budget_by_layer"):
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            expert_budget_by_layer=overrides,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+        )
+
+
+def test_expert_budget_layer_hash_is_order_independent(expert_budget_model_config):
+    def config(overrides):
+        return SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            expert_budget_by_layer=overrides,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+        )
+
+    assert (
+        config({0: 8, 1: 32}).compute_hash()
+        == config(json.loads('{"1": 32, "0": 8}')).compute_hash()
+    )
+    assert config({0: 8, 1: 32}).compute_hash() != config({0: 32, 1: 8}).compute_hash()
+    assert config({0: 8}).compute_hash() != config(None).compute_hash()
+    assert config({}).compute_hash() == config(None).compute_hash()
+
+
 @pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("draft_backend", [None, "triton"])
+@pytest.mark.parametrize(
+    ("budget", "overrides"), [(32, None), (None, {0: 8}), (32, {0: 8, 3: 256})]
+)
 def test_expert_budget_platform_and_draft_isolation(
-    expert_budget_model_config, monkeypatch, tp_size, draft_backend
+    expert_budget_model_config, monkeypatch, tp_size, draft_backend, budget, overrides
 ):
     """Draft copies must preserve resolved state without inheriting the budget."""
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
@@ -2609,7 +2678,8 @@ def test_expert_budget_platform_and_draft_isolation(
     spec = SpeculativeConfig(
         method="mtp",
         num_speculative_tokens=7,
-        expert_budget=32,
+        expert_budget=budget,
+        expert_budget_by_layer=overrides,
         moe_backend=draft_backend,
         target_model_config=expert_budget_model_config,
         target_parallel_config=parallel,
@@ -2632,7 +2702,10 @@ def test_expert_budget_platform_and_draft_isolation(
     assert draft is not target
     assert draft.speculative_config is not spec
     assert draft.speculative_config.expert_budget is None
-    assert spec.expert_budget == 32
+    assert draft.speculative_config.expert_budget_by_layer is None
+    assert not draft.speculative_config.has_expert_budget
+    assert spec.expert_budget == budget
+    assert spec.expert_budget_by_layer == overrides
     assert spec.compute_hash() == target_hash
     assert target.kernel_config.moe_backend == target_backend
     assert draft.instance_id == target.instance_id
@@ -2682,15 +2755,23 @@ def test_expert_budget_draft_overrides_without_speculative_config(
         ({"enable_dbo": True}, True, "tensor parallelism only"),
     ],
 )
+@pytest.mark.parametrize(
+    "budget_options", [{"expert_budget": 32}, {"expert_budget_by_layer": {0: 8}}]
+)
 def test_expert_budget_rejects_unsupported_execution(
-    expert_budget_model_config, monkeypatch, parallel_options, v2, message
+    expert_budget_model_config,
+    monkeypatch,
+    parallel_options,
+    v2,
+    message,
+    budget_options,
 ):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", str(int(v2)))
     parallel = ParallelConfig(distributed_executor_backend="mp", **parallel_options)
     spec = SpeculativeConfig(
         method="mtp",
         num_speculative_tokens=3,
-        expert_budget=32,
+        **budget_options,
         target_model_config=expert_budget_model_config,
         target_parallel_config=parallel,
     )

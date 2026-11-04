@@ -86,7 +86,7 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
 
 ## MoE-Spec expert budgeting
 
-The optional `expert_budget` setting implements the substitution method from
+The optional `expert_budget` and `expert_budget_by_layer` settings implement the substitution method from
 [MoE-Spec](https://arxiv.org/abs/2602.16052) during **target verification only**.
 It supports native MTP on CUDA with Model Runner V2 and ordinary tensor
 parallelism. Initial functional validation targets the unquantized BF16
@@ -101,7 +101,7 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.5-35B-A3B \
 
 For each sequence at each routed MoE layer, vLLM sums FP32 softmax router
 probabilities across the verification root and valid draft tokens. The
-highest-scoring `expert_budget` experts form that sequence's shortlist. Each
+highest-scoring experts up to the layer's budget form that sequence's shortlist. Each
 token then selects its usual number of experts within its shortlist, using
 their original probabilities and the model's selected-weight normalization.
 Ties prefer the lower expert ID. Shared experts do not count toward the budget.
@@ -118,6 +118,38 @@ to shortlists. `expert_budget` defaults to `None` (disabled) and must be an
 integer between the model's per-token top-k and its routed expert count.
 For Qwen3.5-35B-A3B this is 8 through 256; 256 uses the normal routing path.
 
+### Different budgets per layer
+
+Use `expert_budget_by_layer` to override the default at selected target layers:
+
+```json
+{
+  "method": "mtp",
+  "num_speculative_tokens": 7,
+  "expert_budget": 32,
+  "expert_budget_by_layer": {"0": 8, "12": 64, "39": 256}
+}
+```
+
+This gives layer 0 a budget of 8, layer 12 a budget of 64, and layer 39 normal
+routing. Other MoE layers use 32. If `expert_budget` is omitted, unspecified
+layers use normal routing. Both options work in `--speculative-config` and
+the `LLM(..., speculative_config=...)` dictionary.
+
+Keys identify **zero-based target transformer layers**, matching the layer
+indices in the checkpoint, rather than numbering only the MoE layers.
+Qwen3.5-35B-A3B has 40 target layers, all MoE, with IDs 0 through 39.
+Python dictionaries accept integer keys; JSON uses decimal-string keys.
+Values must be strict integers within the addressed layer's routing bounds.
+Invalid indices, duplicate indices after normalization, and overrides for
+layers without routed experts are rejected. An empty map is equivalent to
+omitting the option. A full-expert-count override restores normal routing for
+that layer even when a smaller default is configured.
+
+Budgets are fixed when the engine starts. Each layer still computes a separate
+shortlist for each sequence at each eligible verification pass. MTP draft
+layers never inherit either budget setting.
+
 !!! warning
     A smaller expert budget changes the target model's verification outputs.
     The rejection sampler is unchanged, but generation no longer has the
@@ -131,4 +163,6 @@ selected incompatible backends are rejected. Expert, data, pipeline, and
 context parallelism, microbatch splitting, and incompatible routing schemes
 (such as grouped or sigmoid routing) are unsupported.
 
-For development, see the [Enroot and Slurm functional validation recipe](../../contributing/expert_budget_validation.md).
+For development on DGX Spark, see the [standalone Docker setup](../../contributing/expert_budget_spark.md)
+and [agent handoff](../../contributing/expert_budget_handoff.md). The earlier
+[Enroot and Slurm recipe](../../contributing/expert_budget_validation.md) records H100 validation.

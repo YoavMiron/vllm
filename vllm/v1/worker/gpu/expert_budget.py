@@ -9,11 +9,36 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
+def validate_expert_budget_layers(
+    vllm_config: VllmConfig, model: torch.nn.Module
+) -> None:
+    """Reject overrides that do not identify a constructed target MoE layer."""
+    spec_config = vllm_config.speculative_config
+    if spec_config is None or not spec_config.expert_budget_by_layer:
+        return
+
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
+        MoERunnerInterface,
+    )
+
+    layer_indices = {
+        layer.layer_id
+        for layer in model.modules()
+        if isinstance(layer, MoERunnerInterface)
+    }
+    missing = spec_config.expert_budget_by_layer.keys() - layer_indices
+    if missing:
+        raise ValueError(
+            "expert_budget_by_layer overrides must identify routed target MoE "
+            f"layers; no routed MoE layer was found for indices {sorted(missing)}."
+        )
+
+
 def make_expert_budget_metadata(
     vllm_config: VllmConfig, device: torch.device
 ) -> ExpertBudgetMetadata | None:
     spec_config = vllm_config.speculative_config
-    if spec_config is None or spec_config.expert_budget is None:
+    if spec_config is None or not spec_config.has_expert_budget:
         return None
     max_num_reqs = vllm_config.scheduler_config.max_num_seqs
     return ExpertBudgetMetadata(

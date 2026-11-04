@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 import pytest
@@ -27,13 +28,39 @@ from ...utils import (
 from .._correctness import check_mtp_correctness
 
 
+class _ExpertBudgetTestConfig(TypedDict, total=False):
+    expert_budget: int
+    expert_budget_by_layer: dict[int | str, int]
+
+
+def _expert_budget_router_state(worker):
+    from vllm.model_executor.layers.fused_moe.router.expert_budget_router import (
+        ExpertBudgetRouter,
+    )
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    def budgets(model):
+        return {
+            module.layer_id: (
+                module.router.expert_budget
+                if isinstance(module.router, ExpertBudgetRouter)
+                else None
+            )
+            for module in model.modules()
+            if isinstance(module, MoERunner)
+        }
+
+    return budgets(worker.get_model()), budgets(worker.get_draft_model())
+
+
 @pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "graphs"])
 def test_mtp_expert_budget_preserves_prefill(
     monkeypatch: pytest.MonkeyPatch, vllm_runner, tp_size: int, enforce_eager: bool
 ):
-    """Real MoE routing changes only after prefill; a full budget is a no-op."""
+    """Layer overrides preserve prefill and drafting, and affect verification."""
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     prompts = [
         "The capital of France is",
         "Write a Python function that adds two integers:\n",
@@ -42,10 +69,23 @@ def test_mtp_expert_budget_preserves_prefill(
     sampling = SamplingParams(
         temperature=0, max_tokens=8, ignore_eos=True, logprobs=5, seed=0
     )
+    layer_overrides: dict[int | str, int] = {"0": 8, "12": 64, "39": 256}
+    configurations: dict[str, _ExpertBudgetTestConfig] = {
+        "disabled": {},
+        "full": {"expert_budget": 256},
+        "scalar": {"expert_budget": 8},
+        "uniform": {"expert_budget_by_layer": dict.fromkeys(range(40), 8)},
+        "heterogeneous": {
+            "expert_budget": 32,
+            "expert_budget_by_layer": layer_overrides,
+        },
+        "overrides_only": {"expert_budget_by_layer": layer_overrides},
+    }
     results = {}
-    for budget in (None, 256, 8):
+    for name, budget_config in configurations.items():
         with vllm_runner(
             "Qwen/Qwen3.5-35B-A3B",
+            revision="59d61f3ce65a6d9863b86d2e96597125219dc754",
             dtype="bfloat16",
             tensor_parallel_size=tp_size,
             enforce_eager=enforce_eager,
@@ -66,9 +106,29 @@ def test_mtp_expert_budget_preserves_prefill(
             speculative_config={
                 "method": "mtp",
                 "num_speculative_tokens": 3,
-                "expert_budget": budget,
+                **budget_config,
             },
         ) as runner:
+            overrides = {
+                int(layer): budget
+                for layer, budget in budget_config.get(
+                    "expert_budget_by_layer", {}
+                ).items()
+            }
+            expected = {
+                layer: overrides.get(layer, budget_config.get("expert_budget"))
+                for layer in range(40)
+            }
+            expected = {
+                layer: None if budget == 256 else budget
+                for layer, budget in expected.items()
+            }
+            states = runner.llm.collective_rpc(_expert_budget_router_state)
+            assert len(states) == tp_size
+            for target_budgets, draft_budgets in states:
+                assert target_budgets == expected, name
+                assert draft_budgets, "The real MTP model must contain routed experts"
+                assert all(budget is None for budget in draft_budgets.values())
             outputs = []
             for wave in (prompts[:1], prompts[::-1]):
                 # Admit each batch together so comparisons use the same shapes.
@@ -80,39 +140,40 @@ def test_mtp_expert_budget_preserves_prefill(
                 outputs += runner.llm.wait_for_completion(
                     output_type=RequestOutput, use_tqdm=False
                 )
-            results[budget] = outputs
+            results[name] = outputs
 
-    changed_verification_route = False
-    for baseline, full, budgeted in zip(results[None], results[256], results[8]):
-        ref = baseline.outputs[0]
-        full_output = full.outputs[0]
-        limited = budgeted.outputs[0]
-        prompt_len = len(baseline.prompt_token_ids)
-        assert (
-            len(ref.token_ids) == len(full_output.token_ids) == len(limited.token_ids)
-        )
-        assert len(ref.token_ids) == sampling.max_tokens
-        check_logprobs_close(
-            outputs_0_lst=[(ref.token_ids, ref.text, ref.logprobs)],
-            outputs_1_lst=[
-                (full_output.token_ids, full_output.text, full_output.logprobs)
-            ],
-            name_0="ordinary_mtp",
-            name_1="full_expert_budget",
-            always_check_logprobs=True,
-        )
-        assert ref.routed_experts is not None
-        assert full_output.routed_experts is not None
-        assert limited.routed_experts is not None
-        np.testing.assert_array_equal(ref.routed_experts, full_output.routed_experts)
-        np.testing.assert_array_equal(
-            ref.routed_experts[:prompt_len], limited.routed_experts[:prompt_len]
-        )
-        assert ref.token_ids[0] == limited.token_ids[0]
-        changed_verification_route |= not np.array_equal(
-            ref.routed_experts[prompt_len], limited.routed_experts[prompt_len]
-        )
-    assert changed_verification_route, "Budgeting did not change verification routing"
+    for name, outputs in results.items():
+        changed_verification_route = False
+        assert len(outputs) == len(results["disabled"]) == 4
+        for baseline, budgeted in zip(results["disabled"], outputs):
+            ref = baseline.outputs[0]
+            limited = budgeted.outputs[0]
+            prompt_len = len(baseline.prompt_token_ids)
+            assert len(ref.token_ids) == len(limited.token_ids) == sampling.max_tokens
+            assert ref.routed_experts is not None
+            assert limited.routed_experts is not None
+            np.testing.assert_array_equal(
+                ref.routed_experts[:prompt_len], limited.routed_experts[:prompt_len]
+            )
+            assert ref.token_ids[0] == limited.token_ids[0]
+            changed_verification_route |= not np.array_equal(
+                ref.routed_experts[prompt_len], limited.routed_experts[prompt_len]
+            )
+        if name not in ("disabled", "full"):
+            assert changed_verification_route, name
+
+    for reference, equivalent in (("disabled", "full"), ("scalar", "uniform")):
+        for baseline, actual in zip(results[reference], results[equivalent]):
+            ref = baseline.outputs[0]
+            output = actual.outputs[0]
+            np.testing.assert_array_equal(ref.routed_experts, output.routed_experts)
+            check_logprobs_close(
+                outputs_0_lst=[(ref.token_ids, ref.text, ref.logprobs)],
+                outputs_1_lst=[(output.token_ids, output.text, output.logprobs)],
+                name_0=reference,
+                name_1=equivalent,
+                always_check_logprobs=True,
+            )
 
 
 def _add_random_mtp_module(model_name: str, path: Path) -> Path:

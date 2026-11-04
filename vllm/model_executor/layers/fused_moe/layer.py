@@ -25,6 +25,7 @@ from vllm.model_executor.layers.fused_moe.expert_map_manager import (
 )
 from vllm.model_executor.layers.fused_moe.expert_substitution import (
     SubstitutedRoutedExperts,
+    decoder_layer_index,
     make_expert_substitution,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -268,7 +269,7 @@ def FusedMoEFactory(
     )
     if (
         vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.expert_budget is not None
+        and vllm_config.speculative_config.has_expert_budget
         and (
             expert_substitution is not None
             or is_sequence_parallel
@@ -360,6 +361,7 @@ def FusedMoEFactory(
             hash_indices_table=hash_indices_table,
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
+            layer_index=decoder_layer_index(layer_name),
         )
 
     if params_dtype is None:

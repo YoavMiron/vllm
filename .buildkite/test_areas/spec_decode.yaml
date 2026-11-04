@@ -287,8 +287,18 @@ steps:
     - vllm/model_executor/models/qwen3_5_mtp.py
     - vllm/models/qwen3_5/
     - vllm/v1/worker/gpu/
+    - tests/conftest.py
+    - tests/test_config.py
+    - tests/kernels/moe/test_fused_topk.py
+    - tests/v1/worker/test_gpu_input_batch_v2.py
     - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   commands:
+    - >-
+      pytest -v -s
+      test_config.py
+      kernels/moe/test_fused_topk.py
+      v1/worker/test_gpu_input_batch_v2.py
+      -k expert_budget
     - pytest -v -s v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py -k expert_budget
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode Speculators + MTP"

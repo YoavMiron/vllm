@@ -36,6 +36,7 @@ class _CacheConfig:
 @dataclass
 class _SpeculativeConfig:
     expert_budget: int | None = None
+    expert_budget_by_layer: dict[int, int] | None = None
     attention_backend: str | None = None
     moe_backend: str | None = None
     kv_cache_dtype: str | None = None
@@ -43,6 +44,7 @@ class _SpeculativeConfig:
     draft_load_config: object = None
 
     apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
+    has_expert_budget = SpeculativeConfig.has_expert_budget
 
 
 @dataclass

@@ -458,6 +458,11 @@ class SpeculativeConfig:
     routed expert count (inclusive); the full count leaves routing unchanged.
     Prefill and drafting are unchanged. A smaller budget approximates the
     target distribution, so speculative decoding is no longer lossless."""
+    expert_budget_by_layer: dict[int, int] | None = None
+    """Per-layer overrides for expert_budget, keyed by zero-based target
+    transformer-layer index. JSON decimal-string keys are accepted. Unspecified
+    layers use expert_budget, or native routing when it is unset. Each budget
+    has the same bounds and verification-only semantics as expert_budget."""
     model: str | None = None
     """The name of the draft model, eagle head, or additional weights, if
     provided."""
@@ -747,6 +752,8 @@ class SpeculativeConfig:
         uses_aux_hidden_states = self.uses_aux_hidden_states
         factors.append(uses_aux_hidden_states)
         factors.append(self.expert_budget)
+        if self.expert_budget_by_layer:
+            factors.append(sorted(self.expert_budget_by_layer.items()))
 
         if self.draft_model_config is not None:
             factors.append(self.draft_model_config.compute_hash())
@@ -1591,22 +1598,37 @@ class SpeculativeConfig:
 
         return draft_parallel_config
 
+    @property
+    def has_expert_budget(self) -> bool:
+        return self.expert_budget is not None or bool(self.expert_budget_by_layer)
+
+    def get_expert_budget(self, layer_index: int | None) -> int | None:
+        """Resolve a target MoE layer's budget once during model construction."""
+        if self.expert_budget_by_layer:
+            if layer_index is None:
+                raise ValueError(
+                    "expert_budget_by_layer requires a resolved target layer index."
+                )
+            return self.expert_budget_by_layer.get(layer_index, self.expert_budget)
+        return self.expert_budget
+
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Overlay this config's kernel overrides onto a target VllmConfig.
 
         Only non-None fields override, so an unset field keeps whatever the
         target resolved.
         """
-        if self.expert_budget is not None:
+        if self.has_expert_budget:
             vllm_config = copy.copy(vllm_config)
             if vllm_config.speculative_config is not None:
                 vllm_config.speculative_config = copy.copy(
                     vllm_config.speculative_config
                 )
                 vllm_config.speculative_config.expert_budget = None
+                vllm_config.speculative_config.expert_budget_by_layer = None
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self, src)) is not None:
-                if self.expert_budget is None:
+                if not self.has_expert_budget:
                     sub_config = replace(
                         getattr(vllm_config, config_name), **{dst: value}
                     )
@@ -1617,6 +1639,35 @@ class SpeculativeConfig:
                     setattr(sub_config, dst, value)
                     setattr(vllm_config, config_name, sub_config)
         return vllm_config
+
+    @field_validator("expert_budget_by_layer", mode="before")
+    @classmethod
+    def _parse_expert_budget_by_layer(cls, value: Any) -> dict[int, int] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("expert_budget_by_layer must be a layer-to-budget map.")
+        normalized: dict[int, int] = {}
+        for key, budget in value.items():
+            if isinstance(key, str) and key.isascii() and key.isdecimal():
+                layer_index = int(key)
+            elif type(key) is int and key >= 0:
+                layer_index = key
+            else:
+                raise ValueError(
+                    "expert_budget_by_layer keys must be nonnegative integer "
+                    "layer indices or decimal strings."
+                )
+            if layer_index in normalized:
+                raise ValueError(
+                    f"expert_budget_by_layer has duplicate layer index {layer_index}."
+                )
+            if type(budget) is not int or budget < 1:
+                raise ValueError(
+                    "expert_budget_by_layer values must be positive integers."
+                )
+            normalized[layer_index] = budget
+        return normalized or None
 
     @field_validator("method")
     @classmethod
@@ -1642,7 +1693,7 @@ class SpeculativeConfig:
 
     @model_validator(mode="after")
     def _verify_args(self) -> Self:
-        if self.expert_budget is not None:
+        if self.has_expert_budget:
             if self.method != "mtp" or self.custom_method is not None:
                 raise ValueError("expert_budget requires native MTP (method='mtp').")
             target = self.target_model_config
@@ -1650,11 +1701,37 @@ class SpeculativeConfig:
                 raise ValueError("expert_budget requires a target with routed experts.")
             top_k = target.get_num_experts_per_tok()
             num_experts = target.get_num_experts()
-            if top_k <= 0 or not top_k <= self.expert_budget <= num_experts:
+            if top_k <= 0 or (
+                self.expert_budget is not None
+                and not top_k <= self.expert_budget <= num_experts
+            ):
                 raise ValueError(
                     f"expert_budget must be between the model's per-token top-k "
                     f"({top_k}) and routed expert count ({num_experts}), inclusive."
                 )
+            num_layers = target.get_total_num_hidden_layers()
+            if invalid_layers := sorted(
+                index
+                for index in self.expert_budget_by_layer or {}
+                if index >= num_layers
+            ):
+                raise ValueError(
+                    f"expert_budget_by_layer indices must be in [0, {num_layers}); "
+                    f"got {invalid_layers}."
+                )
+            for index, budget in (self.expert_budget_by_layer or {}).items():
+                layer = target.model_arch_config[index]
+                if layer.num_experts == 0:
+                    raise ValueError(
+                        f"expert_budget_by_layer targets layer {index} without "
+                        "routed experts."
+                    )
+                if not 0 < layer.num_experts_per_token <= budget <= layer.num_experts:
+                    raise ValueError(
+                        f"expert_budget_by_layer[{index}] must be between the "
+                        f"layer's per-token top-k ({layer.num_experts_per_token}) "
+                        f"and routed expert count ({layer.num_experts}), inclusive."
+                    )
 
         if self.tensor_parallel_size is not None:
             raise ValueError(

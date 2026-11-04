@@ -8,6 +8,14 @@ Run `pytest tests/kernels/moe/test_fused_topk.py`.
 import pytest
 import torch
 
+from vllm.config import (
+    CacheConfig,
+    KernelConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.forward_context import (
     ExpertBudgetMetadata,
     ForwardContext,
@@ -22,6 +30,9 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     FusedTopKRouter,
     fused_topk,
+)
+from vllm.model_executor.layers.fused_moe.router.router_factory import (
+    create_fused_moe_router,
 )
 from vllm.platforms import current_platform
 
@@ -453,3 +464,196 @@ def test_expert_budget_graph_replay_updates_eligibility():
         )
         torch.testing.assert_close(weights, expected[0], atol=1e-7, rtol=2e-6)
         torch.testing.assert_close(ids, expected[1], atol=0, rtol=0)
+
+
+def _layer_budget_config(model_config, default_budget=None, overrides=None):
+    parallel = ParallelConfig()
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=7,
+        expert_budget=default_budget,
+        expert_budget_by_layer=overrides or {0: 8, 1: 32, 2: 256},
+        target_model_config=model_config,
+        target_parallel_config=parallel,
+    )
+    return VllmConfig(
+        model_config=model_config,
+        parallel_config=parallel,
+        speculative_config=spec,
+        cache_config=CacheConfig(enable_prefix_caching=False),
+        kernel_config=KernelConfig(moe_backend="triton"),
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("ranges", [[(0, 7)], [(2, 3), (7, 5), (0, 0)]])
+@pytest.mark.parametrize("default_budget", [None, 64])
+@pytest.mark.parametrize("renormalize", [True, False])
+def test_expert_budget_by_layer_factory_routes_independent_sequences(
+    expert_budget_model_config, monkeypatch, ranges, default_budget, renormalize
+):
+    """Layer overrides and defaults retain independent per-sequence shortlists."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    config = _layer_budget_config(expert_budget_model_config, default_budget)
+    torch.manual_seed(29)
+    num_tokens = max(start + length for start, length in ranges) + 2
+    logits = torch.randn((num_tokens, 256), device="cuda", dtype=torch.bfloat16)
+    hidden = torch.empty((num_tokens, 32), device="cuda", dtype=torch.bfloat16)
+    native = FusedTopKRouter(8, 256, renormalize=renormalize)
+    native_weights, native_ids = native.select_experts(hidden, logits)
+    with set_current_vllm_config(config):
+        routers = [
+            create_fused_moe_router(8, 256, renormalize, layer_index=index)
+            for index in range(4)
+        ]
+
+    for router, budget in zip(routers, [8, 32, 256, default_budget or 256]):
+        assert isinstance(router, ExpertBudgetRouter) == (budget < 256)
+        assert router.supports_monolithic_kernels == (budget == 256)
+        with override_forward_context(_budget_context(*zip(*ranges))):
+            weights, ids = router.select_experts(hidden, logits)
+        expected = _budget_reference(
+            logits, native_weights, native_ids, ranges, budget, renormalize
+        )
+        torch.testing.assert_close(
+            weights,
+            expected[0],
+            atol=0 if budget == 256 else 1e-7,
+            rtol=0 if budget == 256 else 2e-6,
+        )
+        torch.testing.assert_close(ids, expected[1], atol=0, rtol=0)
+        for start, length in ranges:
+            if length == 0:
+                continue
+            assert ids[start : start + length].unique().numel() <= budget
+            with override_forward_context(_budget_context([0], [length])):
+                independent = router.select_experts(
+                    hidden[start : start + length], logits[start : start + length]
+                )
+            torch.testing.assert_close(
+                weights[start : start + length], independent[0], atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                ids[start : start + length], independent[1], atol=0, rtol=0
+            )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_expert_budget_by_layer_graph_replay(expert_budget_model_config, monkeypatch):
+    """Every layer reads refreshed shared boundaries, including native layers."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    config = _layer_budget_config(expert_budget_model_config)
+    with set_current_vllm_config(config):
+        routers = [
+            create_fused_moe_router(8, 256, layer_index=index) for index in range(4)
+        ]
+    torch.manual_seed(31)
+    logits = torch.randn((13, 256), device="cuda")
+    hidden = torch.empty((13, 32), device="cuda")
+    native = FusedTopKRouter(8, 256)
+    context = _budget_context([0, 0, 0], [0, 0, 0])
+    metadata = context.expert_budget_metadata
+    assert metadata is not None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), override_forward_context(context):
+        for router in routers:
+            router.select_experts(hidden, logits)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), override_forward_context(context):
+        outputs = [router.select_experts(hidden, logits) for router in routers]
+
+    for ranges in [[(2, 3), (7, 4), (0, 0)], [(9, 2), (0, 0), (1, 5)], [(0, 0)] * 3]:
+        fresh = _budget_context(*zip(*ranges)).expert_budget_metadata
+        assert fresh is not None
+        metadata.starts.copy_(fresh.starts)
+        metadata.lengths.copy_(fresh.lengths)
+        logits.copy_(torch.randn_like(logits))
+        graph.replay()
+        native_weights, native_ids = native.select_experts(hidden, logits)
+        for (weights, ids), budget in zip(outputs, [8, 32, 256, 256]):
+            expected = _budget_reference(
+                logits, native_weights, native_ids, ranges, budget, True
+            )
+            torch.testing.assert_close(weights, expected[0], atol=1e-7, rtol=2e-6)
+            torch.testing.assert_close(ids, expected[1], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_expert_budget_by_layer_factory_rejects_incompatible_layers(
+    expert_budget_model_config, monkeypatch
+):
+    """Missing identity, layer-specific bounds, and unsupported routing fail early."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    config = _layer_budget_config(expert_budget_model_config)
+    with set_current_vllm_config(config):
+        with pytest.raises(ValueError, match="layer"):
+            create_fused_moe_router(8, 256)
+        with pytest.raises(ValueError, match="top_k"):
+            create_fused_moe_router(16, 256, layer_index=0)
+        with pytest.raises(ValueError, match="number of experts"):
+            create_fused_moe_router(8, 16, layer_index=1)
+        with pytest.raises(ValueError, match="ordinary CUDA softmax"):
+            create_fused_moe_router(8, 256, scoring_func="sigmoid", layer_index=3)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("prefix", ["experts", "model.layers.1.mlp.0.experts"])
+def test_expert_budget_by_layer_rejects_unresolved_prefix(
+    expert_budget_model_config, monkeypatch, prefix
+):
+    """Neither absent nor ambiguous decoder identity may silently ignore a budget."""
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    config = _layer_budget_config(expert_budget_model_config)
+    with set_current_vllm_config(config), pytest.raises(ValueError, match="layer"):
+        FusedMoEFactory(
+            num_experts=256,
+            top_k=8,
+            hidden_size=64,
+            intermediate_size=32,
+            params_dtype=torch.bfloat16,
+            tp_size=1,
+            dp_size=1,
+            pcp_size=1,
+            prefix=prefix,
+        )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_expert_budget_by_layer_requires_constructed_routed_layer(
+    expert_budget_model_config, monkeypatch, dist_init
+):
+    """A full-budget MoE counts as routed, while a dense layer cannot consume a key."""
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.v1.worker.gpu.expert_budget import validate_expert_budget_layers
+
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    config = _layer_budget_config(
+        expert_budget_model_config, overrides={0: 8, 1: 32, 2: 256, 3: 64}
+    )
+    with set_current_vllm_config(config), torch.device("cuda"):
+        layers = torch.nn.ModuleList(
+            [
+                FusedMoEFactory(
+                    num_experts=256,
+                    top_k=8,
+                    hidden_size=64,
+                    intermediate_size=32,
+                    params_dtype=torch.bfloat16,
+                    tp_size=1,
+                    dp_size=1,
+                    pcp_size=1,
+                    prefix=f"model.layers.{index}.mlp.experts",
+                )
+                for index in range(4)
+            ]
+        )
+    assert isinstance(layers[0].router, ExpertBudgetRouter)
+    assert type(layers[2].router) is FusedTopKRouter
+    validate_expert_budget_layers(config, layers)
+    layers[3] = torch.nn.Linear(64, 64)
+    with pytest.raises(ValueError, match="3"):
+        validate_expert_budget_layers(config, layers)

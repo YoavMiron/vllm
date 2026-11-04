@@ -83,6 +83,39 @@ logger = init_logger(__name__)
 
 
 @pytest.fixture
+def expert_budget_model_config(tmp_path: pathlib.Path):
+    from transformers import Qwen3_5MoeTextConfig
+
+    from vllm.config import ModelConfig
+
+    Qwen3_5MoeTextConfig(
+        architectures=["Qwen3_5MoeForCausalLM"],
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        num_experts=256,
+        num_experts_per_tok=8,
+        vocab_size=128,
+        mtp_num_hidden_layers=1,
+    ).save_pretrained(tmp_path)
+    return ModelConfig(
+        model=str(tmp_path),
+        tokenizer_mode="skip",
+        max_model_len=1024,
+        enforce_eager=True,
+    )
+
+
+@pytest.fixture
 def sample_json_schema():
     return {
         "type": "object",

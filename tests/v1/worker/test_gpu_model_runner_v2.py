@@ -570,6 +570,7 @@ def test_standalone_draft_kv_dtype_override(
     speculator.draft_model_config = object()
     spec = SimpleNamespace(
         expert_budget=None,
+        has_expert_budget=False,
         kv_cache_dtype=draft_dtype,
         moe_backend=draft_moe,
         attention_backend=draft_attn,

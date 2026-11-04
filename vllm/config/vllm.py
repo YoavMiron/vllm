@@ -3327,7 +3327,7 @@ class VllmConfig:
 
     def _verify_expert_budget(self) -> None:
         spec = self.speculative_config
-        if spec is None or spec.expert_budget is None:
+        if spec is None or not spec.has_expert_budget:
             return
 
         if not current_platform.is_cuda():

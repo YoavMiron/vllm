@@ -155,6 +155,7 @@ only apply to model-based methods such as `draft_model`, `mtp`, `eagle3`, and
 | `model` | `string` | `None` | Draft model, EAGLE head, or auxiliary model identifier. For `ngram`, `ngram_gpu`, `suffix`, and `mtp`, this can often be omitted. |
 | `num_speculative_tokens` | `integer > 0` | `None` | Number of speculative tokens to propose per step. Required for methods that do not infer it from model metadata. |
 | `expert_budget` | `integer` | `None` | Approximate MoE-Spec substitution during target verification, independently per sequence and layer. Requires native MTP on CUDA with Model Runner V2; see [expert budgeting](mtp.md#moe-spec-expert-budgeting). |
+| `expert_budget_by_layer` | `object` | `None` | Per-layer overrides of `expert_budget`, keyed by zero-based target transformer-layer index. Unspecified layers use the default budget, or normal routing when no default is set. |
 | `draft_tensor_parallel_size` | `integer >= 1` | `None` | Tensor parallel size for the draft model. |
 | `max_model_len` | `integer >= 1` | `None` | Maximum context length for the draft model. A draft limit below the target's may also lower the engine's `max_model_len`. |
 | `parallel_drafting` | `boolean` | `false` | Enable parallel draft token generation. Only compatible with EAGLE and draft-model methods. |

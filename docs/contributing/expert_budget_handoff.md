@@ -60,6 +60,25 @@ checkpoint, the range is 8–256. Budget 256 follows normal routing; other valid
 settings such as budget 32 with seven draft tokens are configurable but were
 not part of the real-model validation matrix below.
 
+To use different budgets per layer, replace the speculative configuration with:
+
+```json
+{
+  "method": "mtp",
+  "num_speculative_tokens": 3,
+  "expert_budget": 32,
+  "expert_budget_by_layer": {"0": 8, "12": 64, "39": 256}
+}
+```
+
+Overrides take precedence over the default. This checkpoint's target layers
+are numbered 0–39, all MoE. Layer 39 above uses native routing; other unspecified
+layers use 32. Without `expert_budget`, unspecified layers use native routing.
+Use integer keys in Python or decimal-string keys in JSON and strict integer
+values from 8 through 256. Invalid, duplicate-normalized, or non-MoE layer
+indices are rejected. An empty override map is unset. Budgets cannot change
+while the engine is running; restart it with the new configuration.
+
 For target verification, the router sums FP32 softmax probabilities over each
 sequence's root and valid draft prefix, selects its top-budget experts, and
 restricts each token's usual top-k selection to that shortlist. Original
@@ -91,14 +110,15 @@ other model families have not been functionally validated.
 | Target execution and graph buffer binding | [model runner](../../vllm/v1/worker/gpu/model_runner.py), [CUDA graph manager](../../vllm/v1/worker/gpu/cudagraph_utils.py) |
 | Real-model regression | [Qwen3.5 MTP tests](../../tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py), `test_mtp_expert_budget_preserves_prefill` |
 
-Draft model construction clears the budget only in copied configuration.
+Draft model construction clears both budget settings only in copied configuration.
 Verification metadata uses persistent GPU buffers refreshed before each target
 pass and graph replay; do not replace them with batch-wide expert counts or
 CPU-derived speculative lengths.
 
 ## Completed H100 validation
 
-On November 4, 2026, **82 tests passed with no failures or skips**: 71 targeted
+For the original scalar-budget implementation on November 4, 2026,
+**82 tests passed with no failures or skips**: 71 targeted
 configuration/router/metadata tests, seven draft-override regressions, and
 four real-model cases. The real-model matrix was:
 
@@ -123,6 +143,58 @@ engine instances. Two separate unbudgeted TP=2 control engines with fixed
 admission produced identical token IDs and routes. Qwen3.5's GDN attention
 backend rejects `VLLM_BATCH_INVARIANT`; do not enable it for these tests or
 relax assertions to work around that constraint.
+
+## Per-layer functional validation
+
+The per-layer extension passed **186 tests with no failures or skips** on
+November 4, 2026, using the same pinned checkpoint and amd64 container:
+
+| Suite | Passed |
+| --- | --- |
+| Budget configuration, GPU routing, and verification metadata | 128 |
+| Draft overrides and V2 worker regressions, including EPLB setup | 42 |
+| Qwen3.5 and Qwen3Next shared-expert construction | 12 |
+| Real Qwen3.5: TP=1/TP=2, eager/CUDA graphs | 4 |
+
+Each real-model case ran six configurations: disabled, scalar 256, scalar 8,
+uniform layer overrides of 8, default 32 with `{0: 8, 12: 64, 39: 256}`, and
+the same overrides without a default. Worker inspection confirmed every
+target layer's resolved router and unbudgeted MTP draft routers. Assertions
+passed for unchanged prefill, exact scalar/uniform and disabled/full route
+equivalence, corresponding logprob comparisons, and changed verification
+routes with heterogeneous and override-only configurations.
+
+Validation used H100 80GB nodes `pool0-0058` and `pool0-1370`, two GPUs each,
+under account `coreai_nvfm_llm`, partition `batch`, jobs 30075 and 30109.
+Both allocations were released. Runtime versions were Python 3.12.3,
+Torch 2.14.0+cu130, CUDA 13.0, Triton 3.8.0, and Transformers 5.22.0.
+Source imports and compiled-extension compatibility were verified.
+
+With the environment variables from the [H100 recipe](expert_budget_validation.md)
+set, reproduce the checks inside its prepared container:
+
+```bash
+/opt/moe-spec/.venv/bin/python -m pytest -v \
+    tests/test_config.py tests/kernels/moe/test_fused_topk.py \
+    tests/v1/worker/test_gpu_input_batch_v2.py -k expert_budget
+/opt/moe-spec/.venv/bin/python -m pytest -v \
+    tests/v1/spec_decode/test_draft_attention_backend_override.py \
+    tests/v1/spec_decode/test_draft_moe_backend_override.py \
+    tests/v1/worker/test_gpu_model_runner_v2.py \
+    tests/v1/worker/test_gpu_model_runner_v2_eplb.py
+/opt/moe-spec/.venv/bin/python -m pytest -v \
+    tests/model_executor/layers/test_fused_shared_expert.py \
+    -k 'test_models_fse_init and (qwen3_5 or qwen3_next)'
+/opt/moe-spec/.venv/bin/python -m pytest -v -s \
+    tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py -k expert_budget
+```
+
+The real-model cases ran in separate eager and graph jobs. All pre-commit
+hooks passed, including type checking, documentation lint, and GPU CI wiring.
+Local logs, JUnit reports, runtime versions, commands, source hashes, and
+`validation.json` are in `.cache/moe-spec-layer-validation/` (gitignored).
+This is H100 functional evidence; Spark execution and accuracy, throughput,
+and AL measurements remain unvalidated or deferred as stated above.
 
 ## Historical H100 artifacts
 
