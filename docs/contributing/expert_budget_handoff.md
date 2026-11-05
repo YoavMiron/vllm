@@ -1,18 +1,25 @@
 # MoE-Spec expert budgeting handoff
 
-The deployment target is **one DGX Spark without Slurm**, using native ARM64
+For **one DGX Spark without Slurm**, use native ARM64
 Linux, its GB10 GPU, and Docker. Build the environment with the
 [Spark setup guide](expert_budget_spark.md), including the pinned ARM64 image,
 editable checkout, source-build fallback, and GPU smoke checks. The saved
 amd64 Enroot image from H100 validation is incompatible with Spark.
+
+For **a Slurm cluster with other NVIDIA CUDA hardware**, use the
+[Slurm serving guide](expert_budget_slurm.md). It covers compute-node architecture
+and image selection, driver and memory checks, a mounted source installation,
+single-node tensor parallelism, server launch, readiness, endpoint access, and
+functional validation. Adapt the site account, partition, resource requests,
+and container runtime; record destination-hardware results separately.
 
 The implementation is complete and functionally validated on H100 with
 `Qwen/Qwen3.5-35B-A3B`; it has **not yet been validated on Spark**. Accuracy
 evaluation, throughput benchmarking, and acceptance-length (AL) measurements
 remain deferred. See the
 [feature guide](../features/speculative_decoding/mtp.md#moe-spec-expert-budgeting)
-for semantics. The [Enroot/Slurm recipe](expert_budget_validation.md) records
-the earlier H100 environment; it is not the Spark setup.
+for semantics. The [H100 validation recipe](expert_budget_validation.md) records
+the earlier test environment.
 
 Feature branch: `codex/moe-spec-per-sequence` in the
 [YoavMiron/vllm fork](https://github.com/YoavMiron/vllm/tree/codex/moe-spec-per-sequence).

@@ -9,6 +9,9 @@ are separate follow-up work.
 
 For usage, the completed validation matrix, implementation entry points, and
 saved local artifacts, see the [implementation handoff](expert_budget_handoff.md).
+For serving on another cluster or GPU, use the
+[Slurm serving guide](expert_budget_slurm.md), which includes architecture
+selection, environment checks, resource sizing, and endpoint access.
 
 The commands assume Slurm with Pyxis/Enroot, shared storage for the checkout,
 and H100 GPUs. The example account is `coreai_nvfm_llm`. Prefer the `interactive`
@@ -182,9 +185,12 @@ BASH
 ```
 
 The model test uses real `Qwen/Qwen3.5-35B-A3B` weights in BF16 and compares
-ordinary MTP with budgets 256 and 8 on the same Triton MoE backend. It checks
-full-budget equivalence, unchanged prompt routes, and changed verification
-routes, while reusing request slots across batches of one and three sequences.
+six configurations on the same Triton MoE backend: disabled, scalar 256,
+scalar 8, uniform layer overrides of 8, default 32 with
+`{0: 8, 12: 64, 39: 256}`, and those overrides without a default. It checks
+full-budget and scalar/uniform equivalence, unchanged prompt routes,
+unbudgeted drafting, and changed verification routes, while reusing request
+slots across batches of one and three sequences.
 The four parameter combinations cover TP=1/2 and eager/CUDA graph execution.
 The test queues each complete batch before resuming scheduling to avoid
 timing-dependent prefill sub-batches. Qwen3.5's GDN attention backend does not
@@ -192,9 +198,8 @@ support `VLLM_BATCH_INVARIANT`.
 
 Retain the pytest logs and JUnit reports, the dependency listing, source
 revision and patch, image digest, and resolved model revision with the result.
-The initial model cache was prepared at revision
-`59d61f3ce65a6d9863b86d2e96597125219dc754`; the test uses the model name, so record
-the revision actually resolved by each run. Report an incomplete or failed
+The test pins model revision `59d61f3ce65a6d9863b86d2e96597125219dc754`.
+Record any local revision or memory-setting changes. Report an incomplete or failed
 test explicitly. These commands describe validation and do not claim a
 passing runtime result.
 

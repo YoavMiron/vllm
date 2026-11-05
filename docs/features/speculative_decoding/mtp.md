@@ -164,5 +164,7 @@ context parallelism, microbatch splitting, and incompatible routing schemes
 (such as grouped or sigmoid routing) are unsupported.
 
 For development on DGX Spark, see the [standalone Docker setup](../../contributing/expert_budget_spark.md)
-and [agent handoff](../../contributing/expert_budget_handoff.md). The earlier
-[Enroot and Slurm recipe](../../contributing/expert_budget_validation.md) records H100 validation.
+and [agent handoff](../../contributing/expert_budget_handoff.md). For other NVIDIA
+CUDA clusters, use the [Slurm serving guide](../../contributing/expert_budget_slurm.md).
+The [H100 validation recipe](../../contributing/expert_budget_validation.md)
+records the original test environment.
