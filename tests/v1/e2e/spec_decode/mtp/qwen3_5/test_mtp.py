@@ -29,11 +29,18 @@ from .._correctness import check_mtp_correctness
 
 
 class _ExpertBudgetTestConfig(TypedDict, total=False):
+    accept_moe_commitment_probs: list[float]
+    reuse_expert_cap: int
+    reuse_expert_cap_by_layer: dict[int | str, int]
+    reuse_gate_strength: float
     expert_budget: int
     expert_budget_by_layer: dict[int | str, int]
 
 
 def _expert_budget_router_state(worker):
+    from vllm.model_executor.layers.fused_moe.router.accept_moe_router import (
+        AcceptMoERouter,
+    )
     from vllm.model_executor.layers.fused_moe.router.expert_budget_router import (
         ExpertBudgetRouter,
     )
@@ -44,6 +51,8 @@ def _expert_budget_router_state(worker):
             module.layer_id: (
                 module.router.expert_budget
                 if isinstance(module.router, ExpertBudgetRouter)
+                else "accept_moe"
+                if isinstance(module.router, AcceptMoERouter)
                 else None
             )
             for module in model.modules()
@@ -72,7 +81,11 @@ def test_mtp_expert_budget_preserves_prefill(
     layer_overrides: dict[int | str, int] = {"0": 8, "12": 64, "39": 256}
     configurations: dict[str, _ExpertBudgetTestConfig] = {
         "disabled": {},
+        "accept_moe": {"accept_moe_commitment_probs": [0.81, 0.16, 0.01]},
         "full": {"expert_budget": 256},
+        "reuse_zero": {"reuse_expert_cap": 8, "reuse_gate_strength": 0.0},
+        "reuse_full": {"reuse_expert_cap": 256},
+        "reuse": {"reuse_expert_cap": 16, "reuse_expert_cap_by_layer": layer_overrides},
         "scalar": {"expert_budget": 8},
         "uniform": {"expert_budget_by_layer": dict.fromkeys(range(40), 8)},
         "heterogeneous": {
@@ -111,22 +124,33 @@ def test_mtp_expert_budget_preserves_prefill(
         ) as runner:
             overrides = {
                 int(layer): budget
-                for layer, budget in budget_config.get(
-                    "expert_budget_by_layer", {}
+                for layer, budget in (
+                    budget_config.get("expert_budget_by_layer")
+                    or budget_config.get("reuse_expert_cap_by_layer", {})
                 ).items()
             }
             expected = {
-                layer: overrides.get(layer, budget_config.get("expert_budget"))
+                layer: overrides.get(
+                    layer,
+                    budget_config.get(
+                        "expert_budget", budget_config.get("reuse_expert_cap")
+                    ),
+                )
                 for layer in range(40)
             }
             expected = {
-                layer: None if budget == 256 else budget
+                layer: None
+                if budget == 256 or budget_config.get("reuse_gate_strength") == 0
+                else budget
                 for layer, budget in expected.items()
             }
             states = runner.llm.collective_rpc(_expert_budget_router_state)
             assert len(states) == tp_size
             for target_budgets, draft_budgets in states:
-                assert target_budgets == expected, name
+                if name == "accept_moe":
+                    assert target_budgets == dict.fromkeys(range(40), "accept_moe")
+                else:
+                    assert target_budgets == expected, name
                 assert draft_budgets, "The real MTP model must contain routed experts"
                 assert all(budget is None for budget in draft_budgets.values())
             outputs = []
@@ -156,13 +180,30 @@ def test_mtp_expert_budget_preserves_prefill(
                 ref.routed_experts[:prompt_len], limited.routed_experts[:prompt_len]
             )
             assert ref.token_ids[0] == limited.token_ids[0]
+            if name == "accept_moe":
+                # The first verification root has the same causal history.
+                np.testing.assert_array_equal(
+                    ref.routed_experts[prompt_len], limited.routed_experts[prompt_len]
+                )
+                assert ref.token_ids[:2] == limited.token_ids[:2]
+                # The next row also has identical input tokens in both runs.
+                changed_verification_route |= not np.array_equal(
+                    ref.routed_experts[prompt_len + 1],
+                    limited.routed_experts[prompt_len + 1],
+                )
+                continue
             changed_verification_route |= not np.array_equal(
                 ref.routed_experts[prompt_len], limited.routed_experts[prompt_len]
             )
-        if name not in ("disabled", "full"):
+        if name not in ("disabled", "full", "reuse_full", "reuse_zero"):
             assert changed_verification_route, name
 
-    for reference, equivalent in (("disabled", "full"), ("scalar", "uniform")):
+    for reference, equivalent in (
+        ("disabled", "full"),
+        ("disabled", "reuse_full"),
+        ("disabled", "reuse_zero"),
+        ("scalar", "uniform"),
+    ):
         for baseline, actual in zip(results[reference], results[equivalent]):
             ref = baseline.outputs[0]
             output = actual.outputs[0]

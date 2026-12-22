@@ -2495,6 +2495,165 @@ def test_draft_parallel_config_preserves_ep_without_model(
     assert target_parallel_config.enable_expert_parallel is target_ep
 
 
+@pytest.mark.parametrize(
+    "options, needs_confidence",
+    [
+        ({"reuse_expert_cap": 256}, False),
+        ({"reuse_expert_cap": 8, "reuse_gate_strength": 0}, False),
+        ({"reuse_expert_cap_by_layer": {"0": 32, "2": 256}}, True),
+        ({"reuse_expert_cap": 32, "reuse_gate_strength": 1.5}, True),
+    ],
+)
+def test_expert_budget_reuse_configuration(
+    expert_budget_model_config, options, needs_confidence
+):
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=3,
+        target_model_config=expert_budget_model_config,
+        target_parallel_config=ParallelConfig(),
+        **options,
+    )
+    assert spec.needs_reuse_confidence is needs_confidence
+    assert spec.get_expert_budget(0) == options.get("reuse_expert_cap", 32)
+    assert spec.get_expert_budget(1) == options.get("reuse_expert_cap")
+    assert spec.get_expert_budget(2) == options.get("reuse_expert_cap", 256)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"reuse_expert_cap": 7},
+        {"reuse_expert_cap_by_layer": {"4": 32}},
+        {"reuse_expert_cap_by_layer": {"0": 8, 0: 8}},
+        {"reuse_expert_cap": 32, "expert_budget_by_layer": {0: 16}},
+        {"expert_budget": 8, "reuse_expert_cap_by_layer": {1: 32}},
+        *[
+            {"reuse_expert_cap": 32, "reuse_gate_strength": value}
+            for value in [-1, float("nan"), float("inf")]
+        ],
+    ],
+)
+def test_expert_budget_reuse_invalid_config(expert_budget_model_config, options):
+    with pytest.raises(ValidationError, match="reuse_"):
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+            **options,
+        )
+
+
+def test_expert_budget_reuse_validates_effective_layer_caps(expert_budget_model_config):
+    target = expert_budget_model_config
+    target.model_arch_config.per_layer_overrides = [
+        {"num_experts": 16},
+        {"num_experts": 0, "num_experts_per_token": 0},
+        {},
+        {},
+    ]
+
+    def config(**options):
+        return SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=target,
+            target_parallel_config=ParallelConfig(),
+            **options,
+        )
+
+    with pytest.raises(ValidationError, match="reuse_expert_cap"):
+        config(reuse_expert_cap=32)
+    spec = config(reuse_expert_cap=32, reuse_expert_cap_by_layer={0: 16})
+    assert spec.needs_reuse_confidence
+    assert not config(
+        reuse_expert_cap=256, reuse_expert_cap_by_layer={0: 16}
+    ).needs_reuse_confidence
+    with pytest.raises(ValidationError, match="without routed experts"):
+        config(reuse_expert_cap_by_layer={1: 16})
+    assert (
+        spec.compute_hash()
+        != config(
+            reuse_expert_cap=32,
+            reuse_expert_cap_by_layer={0: 16},
+            reuse_gate_strength=0.5,
+        ).compute_hash()
+    )
+
+
+def test_expert_budget_accept_moe_config(expert_budget_model_config):
+    def config(probs, beta=0.5):
+        return SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+            accept_moe_commitment_probs=probs,
+            accept_moe_beta=beta,
+        )
+
+    spec = config([1, 0.25, 0])
+    from vllm.v1.worker.gpu.expert_budget import make_expert_budget_metadata
+
+    def position_weights(config):
+        metadata = make_expert_budget_metadata(
+            SimpleNamespace(
+                speculative_config=config,
+                scheduler_config=SimpleNamespace(max_num_seqs=2),
+            ),
+            torch.device("cpu"),
+        )
+        assert metadata is not None and metadata.commitment_weights is not None
+        assert metadata.token_confidence is None
+        return metadata.commitment_weights.tolist()
+
+    assert position_weights(spec) == [1, 1, 0.5, 0]
+    assert position_weights(config([1, 0.25, 0], 0)) == [1, 1, 1, 1]
+    assert spec.has_expert_budget
+    assert not spec.needs_reuse_confidence
+    assert spec.get_expert_budget(0) is None
+    assert spec.compute_hash() != config([1, 0.25, 0], 0).compute_hash()
+    assert spec.compute_hash() != config([1, 0.5, 0]).compute_hash()
+    assert spec.compute_hash() != config(None).compute_hash()
+    draft = spec.apply_draft_overrides(SimpleNamespace(speculative_config=spec))
+    assert not draft.speculative_config.has_expert_budget
+    assert spec.accept_moe_commitment_probs == [1, 0.25, 0]
+
+
+@pytest.mark.parametrize(
+    "probs,options",
+    [
+        ([], {}),
+        ([1, 1], {}),
+        ([1, 1, 1, 1], {}),
+        ([1, -0.1, 0], {}),
+        ([1, 1.1, 0], {}),
+        ([1, float("nan"), 0], {}),
+        ([1, float("inf"), 0], {}),
+        ([1, 1, 0], {"accept_moe_beta": -1}),
+        ([1, 1, 0], {"accept_moe_beta": float("inf")}),
+        ([1, 1, 0], {"accept_moe_beta": float("nan")}),
+        ([1, 1, 0], {"expert_budget": 256}),
+        ([1, 1, 0], {"expert_budget_by_layer": {0: 8}}),
+        ([1, 1, 0], {"reuse_expert_cap": 256, "reuse_gate_strength": 0}),
+        ([1, 1, 0], {"reuse_expert_cap_by_layer": {0: 8}}),
+    ],
+)
+def test_expert_budget_accept_moe_invalid_config(
+    expert_budget_model_config, probs, options
+):
+    with pytest.raises(ValidationError, match="accept_moe|mutually exclusive"):
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+            accept_moe_commitment_probs=probs,
+            **options,
+        )
+
+
 @pytest.mark.parametrize("budget", [None, 8, 32, 256])
 def test_expert_budget_accepts_model_bounds(expert_budget_model_config, budget):
     spec = SpeculativeConfig(
@@ -2521,15 +2680,25 @@ def test_expert_budget_rejects_invalid_values(expert_budget_model_config, budget
 
 
 @pytest.mark.parametrize(
-    "budget_options", [{"expert_budget": 8}, {"expert_budget_by_layer": {0: 8}}]
+    "budget_options",
+    [
+        {"expert_budget": 8},
+        {"expert_budget_by_layer": {0: 8}},
+        {"accept_moe_commitment_probs": [1, 0.5, 0.25]},
+    ],
 )
 def test_expert_budget_requires_mtp(budget_options):
-    with pytest.raises(ValueError, match="expert_budget requires native MTP"):
+    with pytest.raises(ValueError, match="requires native MTP"):
         SpeculativeConfig(method="ngram", num_speculative_tokens=3, **budget_options)
 
 
 @pytest.mark.parametrize(
-    "budget_options", [{"expert_budget": 8}, {"expert_budget_by_layer": {0: 8}}]
+    "budget_options",
+    [
+        {"expert_budget": 8},
+        {"expert_budget_by_layer": {0: 8}},
+        {"accept_moe_commitment_probs": [1, 0.5, 0.25]},
+    ],
 )
 def test_expert_budget_rejects_dense_mtp(tmp_path: Path, budget_options):
     from transformers import Qwen3_5TextConfig
@@ -2756,7 +2925,12 @@ def test_expert_budget_draft_overrides_without_speculative_config(
     ],
 )
 @pytest.mark.parametrize(
-    "budget_options", [{"expert_budget": 32}, {"expert_budget_by_layer": {0: 8}}]
+    "budget_options",
+    [
+        {"expert_budget": 32},
+        {"expert_budget_by_layer": {0: 8}},
+        {"accept_moe_commitment_probs": [1, 0.5, 0.25]},
+    ],
 )
 def test_expert_budget_rejects_unsupported_execution(
     expert_budget_model_config,
@@ -2776,7 +2950,7 @@ def test_expert_budget_rejects_unsupported_execution(
         target_parallel_config=parallel,
     )
     if not current_platform.is_cuda():
-        message = "expert_budget requires CUDA"
+        message = "requires CUDA"
     with pytest.raises(ValueError, match=message):
         VllmConfig(
             model_config=expert_budget_model_config,

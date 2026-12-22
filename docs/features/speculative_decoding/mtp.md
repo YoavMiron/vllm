@@ -168,3 +168,122 @@ and [agent handoff](../../contributing/expert_budget_handoff.md). For other NVID
 CUDA clusters, use the [Slurm serving guide](../../contributing/expert_budget_slurm.md).
 The [H100 validation recipe](../../contributing/expert_budget_validation.md)
 records the original test environment.
+
+### Reuse-aware expert gating
+
+To favor expert reuse during MTP verification, set `reuse_expert_cap` in the
+speculative configuration. For example, this Qwen3.5-35B-A3B configuration
+prefers 32 experts by default, prefers eight on layer 0, and uses native
+routing on layer 39.
+
+```json
+{
+  "method": "mtp",
+  "num_speculative_tokens": 7,
+  "reuse_expert_cap": 32,
+  "reuse_expert_cap_by_layer": {"0": 8, "39": 256},
+  "reuse_gate_strength": 1.0
+}
+```
+
+For each sequence and target MoE layer, the gate sums the original router
+logits over the verification root and its valid draft prefix in FP32. The
+root has weight one. Each draft token contributes its own proposal probability
+under the untempered MTP vocabulary softmax, including during greedy drafting.
+The experts with the largest sums form the preferred set.
+
+For a token with per-token top-k of `k`, each preferred expert gets a selection
+bonus equal to `reuse_gate_strength` times the gap between the largest and
+(k+1)th largest original logits. Every routed expert remains eligible, so the
+sequence can use more distinct experts than the cap. Lower expert IDs win ties.
+The MoE combines the selected outputs using the **original, unbiased logits**
+and the model's usual normalization. This implements the confidence-weighted
+gate in [S²-MoE, §4.2](https://arxiv.org/abs/2608.15018).
+
+The strength defaults to one and must be finite and nonnegative. Strength zero
+or a cap equal to the layer's expert count gives native routing. Omitting the
+default cap enables gating only on explicitly configured layers. The cap has
+the same per-layer bounds, target verification scope, and parallelism and router
+requirements as hard expert budgeting. Configure one mode per engine.
+An active gate needs full-vocabulary draft logits, including when local argmax
+reduction is requested. It can change verification outputs, generated tokens,
+and the KV state later reused through prefix caching.
+
+The functional tests cover BF16 Qwen3.5-35B-A3B on NVIDIA GB300 at tensor
+parallel sizes one and two, with eager execution and CUDA graphs. They check
+prefill routing, isolation of MTP draft layers, native routing at zero strength
+or full cap, and changes to verification routes when the gate is active.
+
+### AcceptMoE
+
+AcceptMoE automatically sizes the set of eligible experts at each routed target
+layer for each sequence's MTP verification block. Enable it by supplying a
+commitment probability for every configured draft position. For example, a
+three-token chain with illustrative calibration values can use:
+
+```json
+{
+  "method": "mtp",
+  "num_speculative_tokens": 3,
+  "accept_moe_commitment_probs": [0.81, 0.49, 0.25],
+  "accept_moe_beta": 0.5
+}
+```
+
+Estimate each value on separate, representative prompts using native routing
+and the same target, drafter, and sampling settings. Divide the number of
+draft tokens committed at that position by the number actually proposed at
+that position. With variable-length proposals, count only chains that reached
+the position in the denominator. Entry zero describes the **first draft
+token**. The verified root has an implicit probability of one. The vector is
+fixed at engine startup. All probabilities must be finite and in [0, 1].
+
+Each token contributes its full-softmax router probability for each of its
+natural top-k experts, multiplied by its commitment probability raised to
+`accept_moe_beta`. The exponent defaults to 0.5. Zero weights every position
+equally. The root's natural experts are always eligible. Normalize the
+remaining experts' positive demand into a distribution, then keep the
+highest-demand experts up to the ceiling of its exponentiated entropy.
+Zero residual demand gives the root set alone. An eligible native route keeps
+its original IDs and weights. Other tokens use top-k within the eligible set
+and the model's usual weight normalization. [AcceptMoE, equations 2–6](https://arxiv.org/pdf/2608.02989v1)
+
+This option applies to native MTP chain verification on the same CUDA V2
+softmax-routing path as expert budgeting. Prefill, ordinary decode, MTP
+draft layers, and shared experts use their usual paths. Choose one of
+AcceptMoE, S²-MoE, and MoE-Spec per engine. Constraining verification can
+change generated output. This implementation covers full residency.
+
+### Optional GB300 routing kernels
+
+The same CUDA library provides regular top-8 routing and fused AcceptMoE
+verification on SM 10.3. Build it from the repository root with CUDA 13.2
+and a C++17 host compiler. This command installs it into an editable
+checkout. For a wheel overlay, point `router_dir` at the same package
+directory in the patched runtime.
+
+```bash
+router_dir=vllm/model_executor/layers/fused_moe/router
+nvcc -std=c++17 -O3 -arch=sm_103 --shared -Xcompiler=-fPIC \
+    csrc/moe/gb300_router/native-control/native.cu -o "$router_dir/libgb300_router.so"
+```
+
+The optimized path supports contiguous, aligned BF16 logits, 256 experts,
+renormalized softmax top-8, and int32 output IDs. Fused AcceptMoE uses the
+root plus up to seven draft tokens with a seven-entry commitment profile.
+Other shapes use the existing vLLM routing implementation. On Qwen3.5-35B-A3B,
+use the V2 runner, BF16 weights and the Triton MoE backend. For example:
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.5-35B-A3B \
+    --dtype bfloat16 --tensor-parallel-size 1 --moe-backend triton \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":7,"accept_moe_commitment_probs":[0.846211,0.668018,0.525166,0.424434,0.348305,0.284841,0.231941],"accept_moe_beta":0.5}'
+```
+
+For regular routing with the same drafter, use
+`{"method":"mtp","num_speculative_tokens":7}`. For ordinary decoding, omit
+`--speculative-config`. The worker logs `GB300 router enabled: native_route`
+or `GB300 router enabled: accept_route` when it first selects each kernel.
+Set `GB300_NATIVE_TOPK=0` to use stock regular routing, or
+`ACCEPT_MOE_FUSED=0` to use the Triton AcceptMoE selector, before starting
+the engine. Both kernels support CUDA graph replay.

@@ -15,6 +15,7 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     BaseRouter,
     get_moe_padding_mask,
 )
+from vllm.model_executor.layers.fused_moe.router.gb300_router import try_native
 
 
 def vllm_topk_softmax(
@@ -248,6 +249,23 @@ class FusedTopKRouter(BaseRouter):
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute routing using standard fused top-k."""
+        # GB300 specialization. The public three-output fused_topk API stays
+        # unchanged for callers that need token_expert_indices.
+        if (
+            self.global_num_experts == 256
+            and self.top_k == 8
+            and self.renormalize
+            and self.scoring_func == "softmax"
+            and indices_type in (None, torch.int32)
+            and hidden_states.shape[0] == router_logits.shape[0]
+            and hidden_states.device == router_logits.device
+            and not torch.compiler.is_compiling()
+        ):
+            result = try_native(
+                router_logits, get_moe_padding_mask(router_logits.shape[0])
+            )
+            if result is not None:
+                return result
         topk_weights, topk_ids, token_expert_indices = fused_topk(
             hidden_states=hidden_states,
             gating_output=router_logits,

@@ -38,6 +38,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
 from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -146,6 +147,7 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    reuse_proposal_probs: torch.Tensor | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -178,8 +180,10 @@ class DraftModelSpeculator(BaseSpeculator):
         self.vocab_size = self.draft_model_config.get_vocab_size()
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
+        collect_reuse_confidence = self.speculative_config.needs_reuse_confidence
         self.use_local_argmax_reduction = (
             self.speculative_config.use_local_argmax_reduction
+            and not collect_reuse_confidence
         )
 
         # DP configuration
@@ -213,6 +217,11 @@ class DraftModelSpeculator(BaseSpeculator):
         self.arange_np = np.arange(self.max_num_reqs + 1, dtype=np.int32)
         self.draft_is_prefilling = torch.zeros(self.max_num_reqs, dtype=torch.bool)
 
+        self.reuse_proposal_probs = (
+            torch.empty_like(self.draft_tokens, dtype=torch.float32)
+            if collect_reuse_confidence
+            else None
+        )
         self.draft_token_confidence_probs = torch.empty_like(
             self.draft_tokens, dtype=torch.float32
         )
@@ -602,6 +611,12 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         else:
             sampled = greedy_argmax(logits)
+        if self.reuse_proposal_probs is not None:
+            # Use the selected token's untempered probability even for greedy MTP.
+            probs = compute_token_logprobs(logits, sampled[:, None]).exp_()
+            self.reuse_proposal_probs[: sampled.numel()].scatter_(
+                1, draft_step.reshape(1, 1).expand_as(probs), probs
+            )
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
         return sampled
 

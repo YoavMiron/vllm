@@ -3,6 +3,7 @@
 """Tests for the V2 model runner's InputBatch (vllm.v1.worker.gpu.input_batch)."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -251,6 +252,73 @@ def test_expert_budget_uses_gpu_admitted_counts_and_clears_previous_batch():
     prepare_expert_budget_metadata(metadata, batch, prefill_len, 3, dummy_run=True)
     assert metadata.starts.tolist() == [0, 0, 0, 0]
     assert metadata.lengths.tolist() == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("probabilistic", [False, True])
+def test_expert_budget_reuse_records_actual_proposal_probability(probabilistic):
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import (
+        MTPSpeculator,
+    )
+
+    # Exercise the production sampler and vocabulary reduction with known logits.
+    drafter = object.__new__(MTPSpeculator)
+    drafter.model = SimpleNamespace(compute_logits=torch.nn.Identity())
+    drafter.acceptance_estimator = None
+    drafter.draft_watermarker = None
+    drafter.use_fp64_gumbel = False
+    drafter.use_local_argmax_reduction = False
+    rows = 32
+    logits = torch.arange(4, device=DEVICE, dtype=torch.float32).repeat(rows, 1)
+    drafter.reuse_proposal_probs = torch.full((rows, 2), -1.0, device=DEVICE)
+    cache = (
+        DraftLogitsCache(rows, 2, 4, dtype=torch.float32, fill=0.0, device=DEVICE)
+        if probabilistic
+        else None
+    )
+    indices = torch.arange(rows, device=DEVICE)
+    sampled = drafter.sample_draft(
+        logits,
+        indices,
+        indices.flip(0),
+        logits.new_full((rows,), 10.0),
+        indices,
+        torch.tensor(1, device=DEVICE),
+        cache,
+    )
+    if probabilistic:
+        assert (sampled != 3).any()
+    else:
+        assert (sampled == 3).all()
+    expected = logits.double().softmax(1).gather(1, sampled[:, None]).float()
+    torch.testing.assert_close(drafter.reuse_proposal_probs[:, 1:], expected)
+    assert (drafter.reuse_proposal_probs[:, 0] == -1).all()
+
+
+def test_expert_budget_reuse_confidence_follows_request_slots():
+    batch = _expert_budget_batch(
+        [3, 4, 2], [3, 3, 1], [8, 10, 0], idx_mapping=[2, 0, 1]
+    )
+    batch.input_ids[6] = -1
+    metadata = _expert_budget_metadata(4)
+    metadata.draft_confidence_by_slot = torch.tensor(
+        [[0.25, 0.125], [0.5, 0.5], [0.75, 0.625]], device=DEVICE
+    )
+    metadata.token_confidence = torch.full((9,), -1.0, device=DEVICE)
+    prepare_expert_budget_metadata(metadata, batch, torch.zeros(3, device=DEVICE), 2)
+    assert metadata.starts.tolist() == [0, 4, 0, 0]
+    assert metadata.lengths.tolist() == [3, 2, 0, 0]
+    assert metadata.token_confidence.tolist() == [
+        1,
+        0.75,
+        0.625,
+        -1,
+        1,
+        0.25,
+        -1,
+        -1,
+        -1,
+    ]
 
 
 def test_expert_budget_metadata_cudagraph_replay_changes_eligibility():

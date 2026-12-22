@@ -3330,10 +3330,15 @@ class VllmConfig:
         if spec is None or not spec.has_expert_budget:
             return
 
+        selector = (
+            "AcceptMoE"
+            if spec.accept_moe_commitment_probs is not None
+            else "expert_budget"
+        )
         if not current_platform.is_cuda():
-            raise ValueError("expert_budget requires CUDA.")
+            raise ValueError(f"{selector} requires CUDA.")
         if not self.use_v2_model_runner:
-            raise ValueError("expert_budget requires Model Runner V2.")
+            raise ValueError(f"{selector} requires Model Runner V2.")
         parallel = self.parallel_config
         if (
             parallel.enable_expert_parallel
@@ -3344,7 +3349,7 @@ class VllmConfig:
             or parallel.use_ubatching
         ):
             raise ValueError(
-                "expert_budget supports tensor parallelism only; disable expert, "
+                f"{selector} supports tensor parallelism only; disable expert, "
                 "data, pipeline, and context parallelism and microbatching."
             )
 

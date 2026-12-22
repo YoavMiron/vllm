@@ -11,6 +11,8 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
 
 
 class _FakeSpeculativeConfig(SimpleNamespace):
+    has_reuse_gate = SpeculativeConfig.has_reuse_gate
+    needs_reuse_confidence = SpeculativeConfig.needs_reuse_confidence
     has_expert_budget = SpeculativeConfig.has_expert_budget
     get_expert_budget = SpeculativeConfig.get_expert_budget
 
@@ -35,6 +37,9 @@ def fake_speculative_config(
     spec = _FakeSpeculativeConfig(
         **{
             "custom_method": None,
+            "accept_moe_commitment_probs": None,
+            "reuse_expert_cap": None,
+            "reuse_expert_cap_by_layer": None,
             "expert_budget": None,
             "expert_budget_by_layer": None,
             **fields,

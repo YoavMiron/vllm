@@ -12,6 +12,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
     get_routing_method_type,
 )
+from vllm.model_executor.layers.fused_moe.router.accept_moe_router import (
+    AcceptMoERouter,
+)
 from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_router import (  # noqa: E501
     AiterSharedRoutedFusedMoERouter,
 )
@@ -167,11 +170,23 @@ def create_fused_moe_router(
                 "grouping, custom routing, score bias, hash routing, zero experts, "
                 "fused shared experts, routed scaling, EPLB, or routing simulation"
             )
-        if expert_budget is not None and expert_budget < global_num_experts:
+        if speculative_config.accept_moe_commitment_probs is not None:
+            return AcceptMoERouter(top_k, global_num_experts, renormalize=renormalize)
+        strength = (
+            speculative_config.reuse_gate_strength
+            if speculative_config.has_reuse_gate
+            else None
+        )
+        if (
+            expert_budget is not None
+            and expert_budget < global_num_experts
+            and strength != 0
+        ):
             return ExpertBudgetRouter(
                 top_k=top_k,
                 global_num_experts=global_num_experts,
                 expert_budget=expert_budget,
+                reuse_gate_strength=strength,
                 renormalize=renormalize,
             )
 

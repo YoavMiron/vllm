@@ -21,6 +21,9 @@ from vllm.forward_context import (
     ForwardContext,
     override_forward_context,
 )
+from vllm.model_executor.layers.fused_moe.router.accept_moe_router import (
+    AcceptMoERouter,
+)
 from vllm.model_executor.layers.fused_moe.router.expert_budget_router import (
     ExpertBudgetRouter,
 )
@@ -333,6 +336,230 @@ def _budget_reference(logits, weights, ids, ranges, budget, renormalize):
     return weights, ids
 
 
+def _accept_reference(logits, alpha, native, ranges, normalize):
+    weights, ids = (t.clone() for t in native)
+    for start, length in ranges:
+        if length <= 1:
+            continue
+        rows = logits[start : start + length].double()
+        if rows.isnan().any() or not torch.isfinite(rows.amax(1)).all():
+            continue
+        natural = ids[start : start + length].long()
+        probs = rows.softmax(-1)
+        votes = torch.zeros_like(probs).scatter_(1, natural, probs.gather(1, natural))
+        utility = (alpha[:length, None] * votes).sum(0)
+        root = natural[0]
+        utility[root] = 0
+        positive = utility[utility > 0]
+        eligible = torch.zeros_like(utility, dtype=torch.bool)
+        eligible[root] = True
+        if positive.numel():
+            q = positive / positive.sum()
+            n = min(max(2, int((-(q * q.log()).sum()).exp().ceil())), positive.numel())
+            eligible[utility.argsort(descending=True, stable=True)[:n]] = True
+        if normalize and not torch.isfinite(rows[:, eligible].amax(1)).all():
+            continue
+        for t in range(1, length):
+            if eligible[natural[t]].all():
+                continue
+            candidates = eligible.nonzero().flatten()
+            order = rows[t, candidates].argsort(descending=True, stable=True)
+            choice = candidates[order[: ids.shape[-1]]]
+            ids[start + t] = choice
+            weights[start + t] = (
+                rows[t, choice].softmax(0) if normalize else probs[t, choice]
+            )
+    return weights, ids
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize(
+    "probs,expected_extra",
+    [
+        ([0.0, 0.0, 0.0], []),
+        ([0.75, 0.75, 0.75], [2, 3, 4]),
+        ([0.98, 0.01, 0.01], [2, 3]),
+        ([1.0, 0.0, 0.0], [2]),
+        ([1.0, 1e-30, 0.0], [2, 3]),
+    ],
+)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_expert_budget_accept_moe_cardinality(probs, expected_extra, normalize):
+    logits = torch.tensor(
+        [
+            [4, 3, -8, -8, -8],
+            [2, -3, 4, -8, -8],
+            [2, -3, -8, 4, -8],
+            [2, -3, -8, -8, 4],
+        ],
+        device="cuda",
+        dtype=torch.float,
+    )
+    hidden = torch.empty((4, 32), device="cuda")
+    alpha = torch.tensor([1.0, *probs], device="cuda", dtype=torch.float64)
+    context = _budget_context([0], [4])
+    assert context.expert_budget_metadata is not None
+    context.expert_budget_metadata.commitment_weights = alpha
+    native = FusedTopKRouter(2, 5, renormalize=normalize).select_experts(hidden, logits)
+    with override_forward_context(context):
+        actual = AcceptMoERouter(2, 5, renormalize=normalize).select_experts(
+            hidden, logits
+        )
+    expected = _accept_reference(logits, alpha, native, [(0, 4)], normalize)
+    assert sorted(actual[1].unique().tolist()) == [0, 1, *expected_extra]
+    torch.testing.assert_close(actual[0], expected[0], rtol=2e-6, atol=1e-7)
+    torch.testing.assert_close(actual[1], expected[1], atol=0, rtol=0)
+    kept = (native[1] == expected[1]).all(1)
+    assert torch.equal(actual[0][kept], native[0][kept])
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_expert_budget_accept_moe_underflow():
+    # Only the root experts are eligible; both have zero full-softmax mass in
+    # FP32 on the second row, but their conditional probabilities are distinct.
+    logits = torch.tensor(
+        [[4.0, 3.0, -9.0, -9.0], [-130.0, -125.0, 4.0, 3.0]], device="cuda"
+    )
+    hidden = torch.empty((2, 32), device="cuda")
+    context = _budget_context([0], [2])
+    assert context.expert_budget_metadata is not None
+    context.expert_budget_metadata.commitment_weights = torch.tensor(
+        [1.0, 0.0], device="cuda"
+    )
+    with override_forward_context(context):
+        weights, ids = AcceptMoERouter(2, 4).select_experts(hidden, logits)
+    assert ids[1].tolist() == [1, 0]
+    torch.testing.assert_close(
+        weights[1], torch.tensor([-125.0, -130.0], device="cuda").softmax(0)
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize(
+    "experts,k,positions,dtype",
+    [
+        (13, 3, 5, torch.float32),
+        (256, 8, 8, torch.bfloat16),
+        (256, 8, 8, torch.float16),
+        (256, 8, 8, torch.float32),
+    ],
+)
+def test_expert_budget_accept_moe_graph_replay(normalize, experts, k, positions, dtype):
+    torch.manual_seed(42)
+    logits = torch.randn(16, experts, device="cuda", dtype=dtype)
+    hidden = torch.empty((16, 32), device="cuda")
+    alpha = torch.tensor(
+        [0.65**i for i in range(positions)], device="cuda", dtype=torch.float64
+    )
+    router = AcceptMoERouter(k, experts, renormalize=normalize)
+    context = _budget_context([0, 0, 0], [0, 0, 0])
+    meta = context.expert_budget_metadata
+    assert meta is not None
+    meta.commitment_weights = alpha
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), override_forward_context(context):
+        router.select_experts(hidden, logits)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), override_forward_context(context):
+        actual = router.select_experts(hidden, logits)
+    for ranges in [
+        [(0, 0), (8, positions), (1, 2)],
+        [(2, 5), (9, 3), (0, 0)],
+        [(11, 4), (1, 2), (4, 5)],
+        [(0, 0)] * 3,
+    ]:
+        logits.normal_()
+        logits[3, 0] = float("nan")
+        logits[8, 1] = -float("inf")
+        logits[11, :] = -200
+        logits[11, :3] = 4
+        logits[12, :] = 5
+        logits[12, :3] = torch.tensor([-120.0, -125.0, -130.0], device="cuda")
+        fresh = _budget_context(*zip(*ranges)).expert_budget_metadata
+        assert fresh is not None
+        meta.starts.copy_(fresh.starts)
+        meta.lengths.copy_(fresh.lengths)
+        graph.replay()
+        # The three-output helper always uses the stock routing operator.
+        original = fused_topk(hidden, logits, k, normalize)[:2]
+        expected = _accept_reference(logits, alpha, original, ranges, normalize)
+        kept = (original[1] == expected[1]).all(1)
+        assert torch.equal(
+            actual[0][kept].view(torch.int32), original[0][kept].view(torch.int32)
+        )
+        torch.testing.assert_close(
+            actual[0], expected[0], rtol=2e-6, atol=1e-7, equal_nan=True
+        )
+        torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
+
+
+def _reuse_reference(
+    logits, confidence, weights, ids, ranges, cap, strength, normalize
+):
+    weights, ids = weights.clone(), ids.clone()
+    k = ids.shape[-1]
+    for start, length in ranges:
+        if not length:
+            continue
+        rows = logits[start : start + length].double()
+        aggregate = (confidence[start : start + length, None].double() * rows).sum(0)
+        if not torch.isfinite(aggregate).all():
+            continue
+        preferred = aggregate.argsort(descending=True, stable=True)[:cap]
+        ordered = rows.sort(descending=True).values
+        biased = rows.clone()
+        biased[:, preferred] += strength * (ordered[:, :1] - ordered[:, k : k + 1])
+        chosen = biased.argsort(descending=True, stable=True)[:, :k]
+        ids[start : start + length] = chosen
+        weights[start : start + length] = (
+            rows.gather(1, chosen).softmax(1)
+            if normalize
+            else rows.softmax(1).gather(1, chosen)
+        )
+    return weights, ids
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("normalize", [True, False])
+def test_expert_budget_reuse_scores_and_weights(normalize):
+    # Row 1 retains an outside expert. Rows 3-4 force both chosen original
+    # probabilities to underflow. Rows 5-6 exercise deterministic ties.
+    logits = torch.tensor(
+        [
+            [5, 4, 3, 2, 1],
+            [0, -6, 6, 5, 2],
+            [0, 0, 0, 0, 0],
+            [0, -130, -125, -150, -160],
+            [-200, 5, 6, -200, -200],
+            [1, 1, 1, 1, 1],
+            [1, 1, 1, 1, 1],
+            [float("nan"), 0, 1, 2, 3],
+            [0, 1, 2, 3, 4],
+        ],
+        device="cuda",
+        dtype=torch.float32,
+    )
+    confidence = torch.tensor([1, 0.01, 0, 1, 1, 1, 0.5, 1, 0.5], device="cuda")
+    ranges = [(0, 2), (3, 2), (5, 2), (7, 2), (0, 0)]
+    hidden = torch.empty((len(logits), 32), device="cuda")
+    router = ExpertBudgetRouter(2, 5, 2, normalize, reuse_gate_strength=2)
+    native = FusedTopKRouter(2, 5, renormalize=normalize).select_experts(hidden, logits)
+    context = _budget_context(*zip(*ranges))
+    assert context.expert_budget_metadata is not None
+    context.expert_budget_metadata.token_confidence = confidence
+    with override_forward_context(context):
+        weights, ids = router.select_experts(hidden, logits)
+    expected = _reuse_reference(logits, confidence, *native, ranges, 2, 2, normalize)
+    torch.testing.assert_close(ids, expected[1])
+    torch.testing.assert_close(weights, expected[0], rtol=2e-6, atol=1e-7)
+    assert ids[1].tolist() == [0, 2]
+    assert ids[3].tolist() == [2, 1]
+    assert ids[5].tolist() == [0, 1]
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 @pytest.mark.parametrize("ranges", [[(0, 7)], [(3, 3), (8, 5), (15, 2), (0, 0)]])
 @pytest.mark.parametrize(
@@ -432,16 +659,19 @@ def test_expert_budget_extreme_logits(renormalize):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_expert_budget_graph_replay_updates_eligibility():
+@pytest.mark.parametrize("strength", [None, 0.75], ids=["hard", "reuse"])
+def test_expert_budget_graph_replay_updates_eligibility(strength):
     """Capture without verification must still budget fresh ranges on replay."""
     torch.manual_seed(7)
     logits = torch.randn((13, 16), device="cuda")
     hidden = torch.empty((13, 32), device="cuda")
-    router = ExpertBudgetRouter(4, 16, 5)
+    router = ExpertBudgetRouter(4, 16, 5, reuse_gate_strength=strength)
     native = FusedTopKRouter(4, 16)
     context = _budget_context([0, 0, 0], [0, 0, 0])
     metadata = context.expert_budget_metadata
     assert metadata is not None
+    if strength is not None:
+        metadata.token_confidence = torch.zeros(len(logits), device="cuda")
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream), override_forward_context(context):
@@ -457,11 +687,25 @@ def test_expert_budget_graph_replay_updates_eligibility():
         metadata.starts.copy_(fresh.starts)
         metadata.lengths.copy_(fresh.lengths)
         logits.copy_(torch.randn_like(logits))
+        if metadata.token_confidence is not None:
+            metadata.token_confidence.uniform_()
         graph.replay()
         native_weights, native_ids = native.select_experts(hidden, logits)
-        expected = _budget_reference(
-            logits, native_weights, native_ids, ranges, 5, True
-        )
+        if metadata.token_confidence is None:
+            expected = _budget_reference(
+                logits, native_weights, native_ids, ranges, 5, True
+            )
+        else:
+            expected = _reuse_reference(
+                logits,
+                metadata.token_confidence,
+                native_weights,
+                native_ids,
+                ranges,
+                5,
+                strength,
+                True,
+            )
         torch.testing.assert_close(weights, expected[0], atol=1e-7, rtol=2e-6)
         torch.testing.assert_close(ids, expected[1], atol=0, rtol=0)
 

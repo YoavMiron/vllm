@@ -6,9 +6,15 @@ import functools
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import field
-from typing import TYPE_CHECKING, Any, Literal, Self, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, get_args
 
-from pydantic import Field, SkipValidation, field_validator, model_validator
+from pydantic import (
+    Field,
+    SkipValidation,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
@@ -463,6 +469,28 @@ class SpeculativeConfig:
     transformer-layer index. JSON decimal-string keys are accepted. Unspecified
     layers use expert_budget, or native routing when it is unset. Each budget
     has the same bounds and verification-only semantics as expert_budget."""
+
+    reuse_expert_cap: int | None = Field(default=None, strict=True, ge=1)
+    """Number of preferred routed experts per sequence during target MTP
+    verification. Experts outside this set remain eligible."""
+
+    reuse_expert_cap_by_layer: dict[int, int] | None = None
+    """Per-layer overrides of reuse_expert_cap, keyed by target layer index."""
+
+    reuse_gate_strength: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+    """Scale the per-token reuse selection bias. Zero gives native routing."""
+
+    accept_moe_commitment_probs: (
+        list[Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]]
+        | None
+    ) = None
+    """Enable AcceptMoE using marginal commitment probabilities for draft
+    positions 1 through num_speculative_tokens. The root is implicit."""
+
+    accept_moe_beta: float = Field(default=0.5, ge=0, allow_inf_nan=False)
+    """Exponent applied to AcceptMoE commitment probabilities (zero gives
+    equal weight to every valid position)."""
+
     model: str | None = None
     """The name of the draft model, eagle head, or additional weights, if
     provided."""
@@ -751,6 +779,19 @@ class SpeculativeConfig:
         # they return intermediate hidden states in addition to the final hidden state.
         uses_aux_hidden_states = self.uses_aux_hidden_states
         factors.append(uses_aux_hidden_states)
+        if self.accept_moe_commitment_probs is not None:
+            factors.append(
+                ("accept_moe", self.accept_moe_commitment_probs, self.accept_moe_beta)
+            )
+        if self.has_reuse_gate:
+            factors.append(
+                (
+                    "reuse_gate",
+                    self.reuse_expert_cap,
+                    sorted((self.reuse_expert_cap_by_layer or {}).items()),
+                    self.reuse_gate_strength,
+                )
+            )
         factors.append(self.expert_budget)
         if self.expert_budget_by_layer:
             factors.append(sorted(self.expert_budget_by_layer.items()))
@@ -1409,6 +1450,7 @@ class SpeculativeConfig:
             config_cls.adaptive_verification_uses_draft_logits
             and self.enable_adaptive_verification
             and self.use_local_argmax_reduction
+            and not self.needs_reuse_confidence
         ):
             raise ValueError(
                 "Adaptive verification estimates per-position acceptance from "
@@ -1599,18 +1641,47 @@ class SpeculativeConfig:
         return draft_parallel_config
 
     @property
+    def has_reuse_gate(self) -> bool:
+        return self.reuse_expert_cap is not None or bool(self.reuse_expert_cap_by_layer)
+
+    @property
+    def needs_reuse_confidence(self) -> bool:
+        if not self.has_reuse_gate or self.reuse_gate_strength == 0:
+            return False
+        target = self.target_model_config
+        if target is None:
+            return False
+        for index in range(target.get_total_num_hidden_layers()):
+            cap = self.get_expert_budget(index)
+            if cap is not None and cap < target.model_arch_config[index].num_experts:
+                return True
+        return False
+
+    @property
     def has_expert_budget(self) -> bool:
-        return self.expert_budget is not None or bool(self.expert_budget_by_layer)
+        """Whether the target uses a verification-time expert selector."""
+        return (
+            self.expert_budget is not None
+            or bool(self.expert_budget_by_layer)
+            or self.has_reuse_gate
+            or self.accept_moe_commitment_probs is not None
+        )
 
     def get_expert_budget(self, layer_index: int | None) -> int | None:
         """Resolve a target MoE layer's budget once during model construction."""
-        if self.expert_budget_by_layer:
+        default = self.reuse_expert_cap if self.has_reuse_gate else self.expert_budget
+        overrides = (
+            self.reuse_expert_cap_by_layer
+            if self.has_reuse_gate
+            else self.expert_budget_by_layer
+        )
+        if overrides:
             if layer_index is None:
                 raise ValueError(
-                    "expert_budget_by_layer requires a resolved target layer index."
+                    "Per-layer expert settings require a resolved target layer index."
                 )
-            return self.expert_budget_by_layer.get(layer_index, self.expert_budget)
-        return self.expert_budget
+            return overrides.get(layer_index, default)
+        return default
 
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Overlay this config's kernel overrides onto a target VllmConfig.
@@ -1624,6 +1695,9 @@ class SpeculativeConfig:
                 vllm_config.speculative_config = copy.copy(
                     vllm_config.speculative_config
                 )
+                vllm_config.speculative_config.accept_moe_commitment_probs = None
+                vllm_config.speculative_config.reuse_expert_cap = None
+                vllm_config.speculative_config.reuse_expert_cap_by_layer = None
                 vllm_config.speculative_config.expert_budget = None
                 vllm_config.speculative_config.expert_budget_by_layer = None
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
@@ -1640,13 +1714,17 @@ class SpeculativeConfig:
                     setattr(vllm_config, config_name, sub_config)
         return vllm_config
 
-    @field_validator("expert_budget_by_layer", mode="before")
+    @field_validator(
+        "expert_budget_by_layer", "reuse_expert_cap_by_layer", mode="before"
+    )
     @classmethod
-    def _parse_expert_budget_by_layer(cls, value: Any) -> dict[int, int] | None:
+    def _parse_expert_budget_by_layer(
+        cls, value: Any, info: ValidationInfo
+    ) -> dict[int, int] | None:
         if value is None:
             return None
         if not isinstance(value, dict):
-            raise ValueError("expert_budget_by_layer must be a layer-to-budget map.")
+            raise ValueError(f"{info.field_name} must be a layer-to-budget map.")
         normalized: dict[int, int] = {}
         for key, budget in value.items():
             if isinstance(key, str) and key.isascii() and key.isdecimal():
@@ -1655,17 +1733,15 @@ class SpeculativeConfig:
                 layer_index = key
             else:
                 raise ValueError(
-                    "expert_budget_by_layer keys must be nonnegative integer "
+                    f"{info.field_name} keys must be nonnegative integer "
                     "layer indices or decimal strings."
                 )
             if layer_index in normalized:
                 raise ValueError(
-                    f"expert_budget_by_layer has duplicate layer index {layer_index}."
+                    f"{info.field_name} has duplicate layer index {layer_index}."
                 )
             if type(budget) is not int or budget < 1:
-                raise ValueError(
-                    "expert_budget_by_layer values must be positive integers."
-                )
+                raise ValueError(f"{info.field_name} values must be positive integers.")
             normalized[layer_index] = budget
         return normalized or None
 
@@ -1693,12 +1769,47 @@ class SpeculativeConfig:
 
     @model_validator(mode="after")
     def _verify_args(self) -> Self:
+        if self.accept_moe_commitment_probs is not None:
+            if (
+                self.has_reuse_gate
+                or self.expert_budget is not None
+                or self.expert_budget_by_layer
+            ):
+                raise ValueError(
+                    "AcceptMoE, S²-MoE, and MoE-Spec are mutually exclusive."
+                )
+            if len(self.accept_moe_commitment_probs) != self.num_speculative_tokens:
+                raise ValueError(
+                    "accept_moe_commitment_probs requires one probability "
+                    "per draft position (excluding the root)."
+                )
         if self.has_expert_budget:
+            if self.has_reuse_gate and (
+                self.expert_budget is not None or self.expert_budget_by_layer
+            ):
+                raise ValueError(
+                    "reuse_expert_cap and expert_budget are mutually exclusive."
+                )
+            overrides = (
+                self.reuse_expert_cap_by_layer
+                if self.has_reuse_gate
+                else self.expert_budget_by_layer
+            ) or {}
+            field_name = (
+                "reuse_expert_cap_by_layer"
+                if self.has_reuse_gate
+                else "expert_budget_by_layer"
+            )
+            selector = (
+                "AcceptMoE"
+                if self.accept_moe_commitment_probs is not None
+                else "expert_budget"
+            )
             if self.method != "mtp" or self.custom_method is not None:
-                raise ValueError("expert_budget requires native MTP (method='mtp').")
+                raise ValueError(f"{selector} requires native MTP (method='mtp').")
             target = self.target_model_config
             if target is None or target.get_num_experts() == 0:
-                raise ValueError("expert_budget requires a target with routed experts.")
+                raise ValueError(f"{selector} requires a target with routed experts.")
             top_k = target.get_num_experts_per_tok()
             num_experts = target.get_num_experts()
             if top_k <= 0 or (
@@ -1711,24 +1822,27 @@ class SpeculativeConfig:
                 )
             num_layers = target.get_total_num_hidden_layers()
             if invalid_layers := sorted(
-                index
-                for index in self.expert_budget_by_layer or {}
-                if index >= num_layers
+                index for index in overrides if index >= num_layers
             ):
                 raise ValueError(
-                    f"expert_budget_by_layer indices must be in [0, {num_layers}); "
+                    f"{field_name} indices must be in [0, {num_layers}); "
                     f"got {invalid_layers}."
                 )
-            for index, budget in (self.expert_budget_by_layer or {}).items():
+            indices = range(num_layers) if self.has_reuse_gate else overrides.keys()
+            for index in indices:
+                budget = self.get_expert_budget(index)
+                if budget is None:
+                    continue
                 layer = target.model_arch_config[index]
                 if layer.num_experts == 0:
+                    if index not in overrides:
+                        continue
                     raise ValueError(
-                        f"expert_budget_by_layer targets layer {index} without "
-                        "routed experts."
+                        f"{field_name} targets layer {index} without routed experts."
                     )
                 if not 0 < layer.num_experts_per_token <= budget <= layer.num_experts:
                     raise ValueError(
-                        f"expert_budget_by_layer[{index}] must be between the "
+                        f"{field_name}[{index}] must be between the "
                         f"layer's per-token top-k ({layer.num_experts_per_token}) "
                         f"and routed expert count ({layer.num_experts}), inclusive."
                     )

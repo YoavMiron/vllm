@@ -143,6 +143,12 @@ class ExpertBudgetMetadata:
 
     starts: torch.Tensor
     lengths: torch.Tensor
+    # Current target input order; only entries in eligible spans are read.
+    token_confidence: torch.Tensor | None = None
+    # Last proposal in stable request-slot order, before scheduler reordering.
+    draft_confidence_by_slot: torch.Tensor | None = None
+    # Fixed AcceptMoE weights indexed by chain offset, including the root.
+    commitment_weights: torch.Tensor | None = None
 
 
 @dataclass

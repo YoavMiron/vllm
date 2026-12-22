@@ -2107,8 +2107,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_inputs["intermediate_tensors"] = IntermediateTensors(new_tensors)
             del intermediate_tensors
 
+        expert_budget_metadata = self.expert_budget_metadata
+        if (
+            batch_desc.cg_mode == CUDAGraphMode.NONE
+            and not dummy_run
+            and input_batch.num_draft_tokens == 0
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and expert_budget_metadata is not None
+            and expert_budget_metadata.commitment_weights is not None
+        ):
+            # Eager prefill and ordinary decode have no AcceptMoE spans.
+            # Graph replays still need their shared span buffers refreshed.
+            expert_budget_metadata = None
         prepare_expert_budget_metadata(
-            self.expert_budget_metadata,
+            expert_budget_metadata,
             input_batch,
             self.req_states.prefill_len.gpu,
             self.num_speculative_steps,
@@ -2156,7 +2168,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
-                expert_budget_metadata=self.expert_budget_metadata,
+                expert_budget_metadata=expert_budget_metadata,
             ):
                 self.kv_connector.pre_forward(scheduler_output, input_batch)
                 if ubatch_state is not None:
@@ -2404,6 +2416,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            metadata = self.expert_budget_metadata
+            if metadata is not None and metadata.draft_confidence_by_slot is not None:
+                assert isinstance(self.speculator, DraftModelSpeculator)
+                assert self.speculator.reuse_proposal_probs is not None
+                # Only real rows have a unique request slot after graph replay.
+                metadata.draft_confidence_by_slot[input_batch.idx_mapping] = (
+                    self.speculator.reuse_proposal_probs[: input_batch.num_reqs]
+                )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch

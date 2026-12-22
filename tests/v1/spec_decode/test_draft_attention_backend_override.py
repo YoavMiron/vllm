@@ -36,6 +36,9 @@ class _CacheConfig:
 @dataclass
 class _SpeculativeConfig:
     expert_budget: int | None = None
+    accept_moe_commitment_probs: list[float] | None = None
+    reuse_expert_cap: int | None = None
+    reuse_expert_cap_by_layer: dict[int, int] | None = None
     expert_budget_by_layer: dict[int, int] | None = None
     attention_backend: str | None = None
     moe_backend: str | None = None
@@ -44,6 +47,8 @@ class _SpeculativeConfig:
     draft_load_config: object = None
 
     apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
+    has_reuse_gate = SpeculativeConfig.has_reuse_gate
+    needs_reuse_confidence = SpeculativeConfig.needs_reuse_confidence
     has_expert_budget = SpeculativeConfig.has_expert_budget
 
 
