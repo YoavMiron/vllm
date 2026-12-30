@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GB300 top-8 inference. Standalone PyTorch API and vLLM dispatch helpers."""
+"""GB300 Qwen and Nemotron routing. Standalone PyTorch API and vLLM dispatch helpers."""
 
 import ctypes as c
 import logging
@@ -116,3 +116,80 @@ def route(logits, *, starts=None, lengths=None, alpha=None, padding=None):
             "tensor layout, and verification metadata."
         )
     return result
+
+
+@cache
+def _nemotron_launcher(device):
+    so = Path(__file__).with_name("libgb300_router.so")
+    if not so.is_file() or torch.cuda.get_device_capability(device) != (10, 3):
+        return None
+    # Existing installations may contain just the Qwen entry points.
+    launch = getattr(c.CDLL(str(so)), "nemotron_route", None)
+    if launch is not None:
+        launch.argtypes = [c.c_void_p] * 8 + [c.c_int] * 4 + [c.c_void_p]
+        launch.restype = c.c_int
+        logger.info("GB300 router enabled: nemotron_route on %s", device)
+    return launch
+
+
+def try_nemotron(logits, bias, starts, lengths, alpha, budget, positions, padding):
+    """Use a single CUDA launch for both native and verification rows."""
+    if (
+        os.environ.get(
+            "ACCEPT_MOE_FUSED" if alpha is not None else "MOE_SPEC_FUSED", "1"
+        )
+        == "0"
+        or not logits.is_cuda
+        or torch.version.hip is not None
+        or logits.dtype != torch.float32
+        or logits.ndim != 2
+        or logits.shape[1] != 512
+        or not 1 <= logits.shape[0] <= 0x7FFFFFFF // 512
+        or bias.dtype != torch.float32
+        or bias.shape != (512,)
+        or starts.dtype != torch.int32
+        or lengths.dtype != torch.int32
+        or starts.ndim != 1
+        or lengths.shape != starts.shape
+        or starts.numel() > 0x7FFFFFFF // 8
+        or not 2 <= positions <= 8
+        or (
+            alpha is not None
+            and (alpha.dtype != torch.float64 or alpha.shape != (positions,))
+        )
+        or (
+            padding is not None
+            and (padding.dtype != torch.bool or padding.shape != (len(logits),))
+        )
+        or any(
+            t.device != logits.device or not t.is_contiguous()
+            for t in (logits, bias, starts, lengths, alpha, padding)
+            if t is not None
+        )
+    ):
+        return None
+    launch = _nemotron_launcher(logits.device)
+    if launch is None:
+        return None
+    with torch.cuda.device(logits.device):
+        shape = (len(logits), 22)
+        weights = torch.empty(shape, device=logits.device, dtype=torch.float32)
+        ids = torch.empty(shape, device=logits.device, dtype=torch.int32)
+        err = launch(
+            logits.data_ptr(),
+            bias.data_ptr(),
+            starts.data_ptr(),
+            lengths.data_ptr(),
+            alpha.data_ptr() if alpha is not None else None,
+            padding.data_ptr() if padding is not None else None,
+            weights.data_ptr(),
+            ids.data_ptr(),
+            len(logits),
+            starts.numel(),
+            budget or 0,
+            positions,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        if err:
+            raise RuntimeError(f"nemotron_route CUDA launch failed with code {err}")
+    return weights, ids

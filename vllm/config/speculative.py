@@ -459,7 +459,7 @@ class SpeculativeConfig:
     number in the draft model config if present, otherwise, it is required."""
     expert_budget: int | None = Field(default=None, strict=True, ge=1)
     """Maximum routed experts per sequence and MoE layer during target
-    verification, using MoE-Spec substitution. Requires native MTP, Model
+    verification, using MoE-Spec substitution. Requires MTP or LiLiCorr, Model
     Runner V2, and CUDA. Must lie between the model's per-token top-k and
     routed expert count (inclusive); the full count leaves routing unchanged.
     Prefill and drafting are unchanged. A smaller budget approximates the
@@ -1806,7 +1806,20 @@ class SpeculativeConfig:
                 else "expert_budget"
             )
             if self.method != "mtp" or self.custom_method is not None:
-                raise ValueError(f"{selector} requires native MTP (method='mtp').")
+                from vllm.v1.worker.gpu.spec_decode.lilicorr.config import (
+                    LiLiCorrSpeculatorConfig,
+                )
+
+                if (
+                    self.has_reuse_gate
+                    or self.custom_method is not None
+                    or self.method != "dflash"
+                    or not isinstance(self.speculator_config, LiLiCorrSpeculatorConfig)
+                ):
+                    raise ValueError(
+                        f"{selector} requires native MTP or, for MoE-Spec and "
+                        "AcceptMoE, a LiLiCorr draft checkpoint."
+                    )
             target = self.target_model_config
             if target is None or target.get_num_experts() == 0:
                 raise ValueError(f"{selector} requires a target with routed experts.")

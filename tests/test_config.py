@@ -2687,9 +2687,51 @@ def test_expert_budget_rejects_invalid_values(expert_budget_model_config, budget
         {"accept_moe_commitment_probs": [1, 0.5, 0.25]},
     ],
 )
-def test_expert_budget_requires_mtp(budget_options):
+def test_expert_budget_rejects_ngram(budget_options):
     with pytest.raises(ValueError, match="requires native MTP"):
         SpeculativeConfig(method="ngram", num_speculative_tokens=3, **budget_options)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"expert_budget": 32}, {"accept_moe_commitment_probs": [0.7, 0.5, 0.3]}],
+)
+def test_expert_budget_lilicorr_draft(tmp_path, expert_budget_model_config, options):
+    # The method alone cannot distinguish LiLiCorr from other DFlash drafters.
+    def make_spec(architecture, **policy):
+        path = tmp_path / architecture
+        _write_json(
+            path / "config.json",
+            dict(
+                architectures=[architecture],
+                model_type="qwen3",
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                vocab_size=128,
+                max_position_embeddings=2048,
+                block_size=4,
+                dflash_config=dict(mask_token_id=127, target_layer_ids=[1]),
+            ),
+        )
+        return SpeculativeConfig(
+            method="dflash",
+            model=str(path),
+            num_speculative_tokens=3,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+            **policy,
+        )
+
+    spec = make_spec("LiLiCorrDraftModel", **options)
+    assert isinstance(spec.speculator_config, LiLiCorrSpeculatorConfig)
+    assert spec.has_expert_budget
+    with pytest.raises(ValueError, match="requires native MTP"):
+        make_spec("DFlash2DraftModel", **options)
+    with pytest.raises(ValueError, match="requires native MTP"):
+        make_spec("LiLiCorrDraftModel", reuse_expert_cap=32)
 
 
 @pytest.mark.parametrize(

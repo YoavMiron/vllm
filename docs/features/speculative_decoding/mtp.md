@@ -88,9 +88,8 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
 
 The optional `expert_budget` and `expert_budget_by_layer` settings implement the substitution method from
 [MoE-Spec](https://arxiv.org/abs/2602.16052) during **target verification only**.
-It supports native MTP on CUDA with Model Runner V2 and ordinary tensor
-parallelism. Initial functional validation targets the unquantized BF16
-`Qwen/Qwen3.5-35B-A3B` checkpoint.
+Use CUDA with Model Runner V2. Supported combinations include native MTP
+and Nemotron Super with LiLiCorr.
 
 ```bash
 VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.5-35B-A3B \
@@ -99,8 +98,8 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.5-35B-A3B \
     --speculative-config '{"method":"mtp","num_speculative_tokens":7,"expert_budget":32}'
 ```
 
-For each sequence at each routed MoE layer, vLLM sums FP32 softmax router
-probabilities across the verification root and valid draft tokens. The
+On softmax models, each routed layer sums FP32 router probabilities over
+the verification root and valid draft tokens for each sequence. The
 highest-scoring experts up to the layer's budget form that sequence's shortlist. Each
 token then selects its usual number of experts within its shortlist, using
 their original probabilities and the model's selected-weight normalization.
@@ -112,7 +111,7 @@ whole batch may therefore exceed the configured budget. This implements
 substitution only, without truncation, static rankings, depth weighting, or
 root protection.
 
-Prefill, resumed prefill, ordinary decode, and MTP draft execution retain their
+Prefill, resumed prefill, ordinary decode, and draft execution retain their
 normal routing. Invalid draft slots and CUDA graph padding do not contribute
 to shortlists. `expert_budget` defaults to `None` (disabled) and must be an
 integer between the model's per-token top-k and its routed expert count.
@@ -147,7 +146,7 @@ omitting the option. A full-expert-count override restores normal routing for
 that layer even when a smaller default is configured.
 
 Budgets are fixed when the engine starts. Each layer still computes a separate
-shortlist for each sequence at each eligible verification pass. MTP draft
+shortlist for each sequence at each eligible verification pass. Draft
 layers never inherit either budget setting.
 
 !!! warning
@@ -161,7 +160,7 @@ Expert budgeting requires MoE kernels that accept externally computed routes;
 automatic backend selection uses a compatible decomposed backend. Explicitly
 selected incompatible backends are rejected. Expert, data, pipeline, and
 context parallelism, microbatch splitting, and incompatible routing schemes
-(such as grouped or sigmoid routing) are unsupported.
+such as multi-group top-k are unsupported.
 
 For development on DGX Spark, see the [standalone Docker setup](../../contributing/expert_budget_spark.md)
 and [agent handoff](../../contributing/expert_budget_handoff.md). For other NVIDIA
@@ -217,7 +216,7 @@ or full cap, and changes to verification routes when the gate is active.
 ### AcceptMoE
 
 AcceptMoE automatically sizes the set of eligible experts at each routed target
-layer for each sequence's MTP verification block. Enable it by supplying a
+layer for each sequence's verification block. Enable it by supplying a
 commitment probability for every configured draft position. For example, a
 three-token chain with illustrative calibration values can use:
 
@@ -238,7 +237,7 @@ the position in the denominator. Entry zero describes the **first draft
 token**. The verified root has an implicit probability of one. The vector is
 fixed at engine startup. All probabilities must be finite and in [0, 1].
 
-Each token contributes its full-softmax router probability for each of its
+On softmax models each token contributes its full-softmax probability for its
 natural top-k experts, multiplied by its commitment probability raised to
 `accept_moe_beta`. The exponent defaults to 0.5. Zero weights every position
 equally. The root's natural experts are always eligible. Normalize the
@@ -248,27 +247,88 @@ Zero residual demand gives the root set alone. An eligible native route keeps
 its original IDs and weights. Other tokens use top-k within the eligible set
 and the model's usual weight normalization. [AcceptMoE, equations 2–6](https://arxiv.org/pdf/2608.02989v1)
 
-This option applies to native MTP chain verification on the same CUDA V2
-softmax-routing path as expert budgeting. Prefill, ordinary decode, MTP
-draft layers, and shared experts use their usual paths. Choose one of
-AcceptMoE, S²-MoE, and MoE-Spec per engine. Constraining verification can
+This option uses the same CUDA V2 verification path as expert budgeting.
+Prefill, ordinary decode, draft layers, and shared experts use their usual paths.
+Choose one of AcceptMoE, S²-MoE, and MoE-Spec per engine. Constraining verification can
 change generated output. This implementation covers full residency.
+
+### Nemotron 3.5 Super VL with MTP or LiLiCorr
+
+See [Serve Nemotron with AcceptMoE](nemotron_accept_moe.md) for installation,
+checkpoint revisions, the GB300 build and a runnable LiLiCorr example.
+
+The NVFP4 target uses 512 routed experts in a single group. Its gate selects
+22 experts per token by ranking `sigmoid(logit) + e_score_correction_bias`.
+The mixture weights are the **unbiased sigmoid values** normalized over the
+selected 22. The model applies its routed output scale of 5 once downstream.
+The following adaptations preserve those rules after substitution.
+
+- **AcceptMoE** uses the normalized natural top-22 weights as votes, weighted
+  by commitment as above. It anchors the root's 22 experts and applies the
+  entropy rule to the remaining demand. Reranking uses the corrected scores.
+- **MoE-Spec** sums the corrected selection scores across the valid sequence
+  span and shortlists the highest totals. The budget range is 22 through 512.
+  A budget of 512 leaves routing unchanged. Per-layer overrides use the
+  checkpoint's layer indices, including gaps between routed layers.
+
+Choose one of the following configurations. The commitment vectors are
+**illustrative**. Calibrate MTP and LiLiCorr separately before evaluating
+quality. LiLiCorr uses this branch's `dflash` method with its own checkpoint.
+
+```bash
+target=nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
+mtp_accept='{"method":"mtp","num_speculative_tokens":7,"accept_moe_commitment_probs":[0.8,0.65,0.5,0.4,0.3,0.2,0.1]}'
+mtp_budget='{"method":"mtp","num_speculative_tokens":7,"expert_budget":48,"expert_budget_by_layer":{"1":32}}'
+lilicorr_accept='{"method":"dflash","model":"nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr","num_speculative_tokens":7,"accept_moe_commitment_probs":[0.8,0.65,0.5,0.4,0.3,0.2,0.1]}'
+lilicorr_budget='{"method":"dflash","model":"nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr","num_speculative_tokens":7,"expert_budget":48,"expert_budget_by_layer":{"1":32}}'
+
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$target" --dtype bfloat16 \
+    --language-model-only --trust-remote-code --tensor-parallel-size 1 \
+    --speculative-config "$lilicorr_accept"
+```
+
+The example runs text generation. To measure the native baseline, keep the
+same drafter and remove the policy fields. For policy runs, leave the MoE
+backend on auto so vLLM can select a backend that accepts external routes.
+S²-MoE is unsupported on this gate.
 
 ### Optional GB300 routing kernels
 
-The same CUDA library provides regular top-8 routing and fused AcceptMoE
-verification on SM 10.3. Build it from the repository root with CUDA 13.2
-and a C++17 host compiler. This command installs it into an editable
+One CUDA library provides Qwen and Nemotron kernels on SM 10.3. Build it
+from the repository root with CUDA 13.2 and a C++17 host compiler. This command installs it into an editable
 checkout. For a wheel overlay, point `router_dir` at the same package
 directory in the patched runtime.
 
 ```bash
 router_dir=vllm/model_executor/layers/fused_moe/router
 nvcc -std=c++17 -O3 -arch=sm_103 --shared -Xcompiler=-fPIC \
-    csrc/moe/gb300_router/native-control/native.cu -o "$router_dir/libgb300_router.so"
+    csrc/moe/gb300_router/native-control/native.cu \
+    csrc/moe/gb300_router/nemotron.cu -o "$router_dir/libgb300_router.so"
 ```
 
-The optimized path supports contiguous, aligned BF16 logits, 256 experts,
+For **Nemotron**, the fused kernel handles both policies with contiguous
+FP32 logits and bias, int32 IDs, and up to seven draft tokens. It uses
+an eight-block CUDA cluster per verification span. Each block ranks a
+token's 512 experts in parallel. Histograms narrow the search, then full
+scores and expert IDs determine the exact order within each relevant bin.
+AcceptMoE distributes the FP64 demand and entropy reductions across the
+blocks. Keep the default floating-point compiler settings to preserve the
+native FP32 weight normalization and the entropy cutoff.
+
+The same launch routes uncovered rows natively. The worker logs
+`GB300 router enabled: nemotron_route` on first use. Set `ACCEPT_MOE_FUSED=0`
+or `MOE_SPEC_FUSED=0` to compare against native selection followed by the
+Triton policy kernel. The same fallback runs if the library is missing,
+predates the Nemotron entry point, or the shape or GPU is unsupported.
+
+To compare native, AcceptMoE and MoE-Spec routing, run
+`python benchmarks/kernels/benchmark_nemotron_routing.py` in the patched
+environment. It reports median microseconds per layer for synthetic
+seven-token drafts under CUDA graph replay. This excludes the gate GEMM,
+expert execution, drafting and sampling. Repeat with both fused flags set
+to zero to measure the fallback.
+
+For **Qwen**, the optimized path supports contiguous, aligned BF16 logits, 256 experts,
 renormalized softmax top-8, and int32 output IDs. Fused AcceptMoE uses the
 root plus up to seven draft tokens with a seven-entry commitment profile.
 Other shapes use the existing vLLM routing implementation. On Qwen3.5-35B-A3B,

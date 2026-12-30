@@ -37,6 +37,9 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     GroupedTopKRouter,
 )
+from vllm.model_executor.layers.fused_moe.router.nemotron_budget_router import (
+    NemotronBudgetRouter,
+)
 from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
     RoutingSimulatorRouter,
 )
@@ -78,7 +81,7 @@ def create_fused_moe_router(
     """Factory function to create the appropriate FusedMoERouter subclass based on
     the provided parameters.
 
-    Expert budgeting takes precedence and requires ordinary softmax routing.
+    Expert budgeting supports softmax and single-group Nemotron sigmoid routing.
     Otherwise, the selection logic follows this priority order:
     1. ZeroExpertRouter - if zero_expert_type is not None
     2. CPURouter - on CPU, before scheme-specific routers
@@ -151,12 +154,24 @@ def create_fused_moe_router(
                 "expert_budget must be between the layer's top_k "
                 f"({top_k}) and number of experts ({global_num_experts})"
             )
+        nemotron = (
+            scoring_func == "sigmoid"
+            and e_score_correction_bias is not None
+            and renormalize
+            and (not use_grouped_topk or num_expert_group == topk_group == 1)
+            and not speculative_config.has_reuse_gate
+            and top_k == 22
+            and global_num_experts == 512
+        )
+        softmax = (
+            scoring_func == "softmax"
+            and not use_grouped_topk
+            and e_score_correction_bias is None
+        )
         if (
             not current_platform.is_cuda()
-            or use_grouped_topk
-            or scoring_func != "softmax"
+            or not (softmax or nemotron)
             or custom_routing_function is not None
-            or e_score_correction_bias is not None
             or hash_indices_table is not None
             or zero_expert_type is not None
             or num_fused_shared_experts != 0
@@ -166,11 +181,22 @@ def create_fused_moe_router(
             or envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY != ""
         ):
             raise ValueError(
-                "expert_budget requires ordinary CUDA softmax routing without "
-                "grouping, custom routing, score bias, hash routing, zero experts, "
+                "expert_budget requires ordinary CUDA softmax routing or Nemotron "
+                "single-group sigmoid routing without custom routing, hash routing, "
                 "fused shared experts, routed scaling, EPLB, or routing simulation"
             )
-        if speculative_config.accept_moe_commitment_probs is not None:
+        if nemotron:
+            assert e_score_correction_bias is not None
+            if speculative_config.accept_moe_commitment_probs is not None or (
+                expert_budget is not None and expert_budget < global_num_experts
+            ):
+                assert speculative_config.num_speculative_tokens is not None
+                return NemotronBudgetRouter(
+                    e_score_correction_bias,
+                    expert_budget,
+                    speculative_config.num_speculative_tokens + 1,
+                )
+        elif speculative_config.accept_moe_commitment_probs is not None:
             return AcceptMoERouter(top_k, global_num_experts, renormalize=renormalize)
         strength = (
             speculative_config.reuse_gate_strength

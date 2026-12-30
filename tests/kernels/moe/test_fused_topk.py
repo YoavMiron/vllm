@@ -28,11 +28,15 @@ from vllm.model_executor.layers.fused_moe.router.expert_budget_router import (
     ExpertBudgetRouter,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    FusedTopKBiasRouter,
     fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     FusedTopKRouter,
     fused_topk,
+)
+from vllm.model_executor.layers.fused_moe.router.nemotron_budget_router import (
+    NemotronBudgetRouter,
 )
 from vllm.model_executor.layers.fused_moe.router.router_factory import (
     create_fused_moe_router,
@@ -494,6 +498,139 @@ def test_expert_budget_accept_moe_graph_replay(normalize, experts, k, positions,
             actual[0], expected[0], rtol=2e-6, atol=1e-7, equal_nan=True
         )
         torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("budget", [None, 22, 47, 128])
+@pytest.mark.parametrize("saturate_bins", [False, True])
+def test_nemotron_verification_graph_replay(budget, saturate_bins):
+    """Score bias controls eligibility and IDs, never mixture weights."""
+    torch.manual_seed(17)
+    logits = torch.randn(20, 512, device="cuda")
+    bias = torch.randn(512, device="cuda") * 0.12
+    if saturate_bins:
+        # The GB300 histograms use bias[0] as their origin. Force the other
+        # 511 distinct scores into a single bin spanning the entire cutoff.
+        # The exact reference below must still match on every replay.
+        bias[0] = -1000
+    hidden = torch.empty((20, 32), device="cuda")
+    router = NemotronBudgetRouter(bias, budget, 8)
+    native = FusedTopKBiasRouter(22, 512, e_score_correction_bias=bias)
+    context = _budget_context([0, 0, 0], [0, 0, 0])
+    meta = context.expert_budget_metadata
+    assert meta is not None
+    alpha = torch.tensor(
+        [1, 0.83, 0.61, 0.4, 0.18, 0.08, 0.01, 0], dtype=torch.float64, device="cuda"
+    )
+    if budget is None:
+        meta.commitment_weights = alpha
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), override_forward_context(context):
+        router.select_experts(hidden, logits)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), override_forward_context(context):
+        actual = router.select_experts(hidden, logits)
+    for spans in [[(2, 8), (12, 5), (0, 0)], [(14, 3), (1, 7), (9, 2)], [(0, 0)] * 3]:
+        logits.normal_()
+        fresh = _budget_context(*zip(*spans)).expert_budget_metadata
+        assert fresh is not None
+        meta.starts.copy_(fresh.starts)
+        meta.lengths.copy_(fresh.lengths)
+        graph.replay()
+        original = native.select_experts(hidden, logits)
+        weights, ids = (x.clone() for x in original)
+        for start, length in spans:
+            if not length:
+                continue
+            rows = slice(start, start + length)
+            gate = logits[rows].sigmoid()
+            scores = gate + bias
+            if budget is None:
+                votes = torch.zeros_like(gate, dtype=torch.float64)
+                votes.scatter_(1, ids[rows].long(), weights[rows].double())
+                utility = (votes * alpha[:length, None]).sum(0)
+                anchors = ids[start].long()
+                utility[anchors] = 0
+                q = utility[utility > 0]
+                q = q / q.sum()
+                count = min(q.numel(), max(2, int((-(q * q.log()).sum()).exp().ceil())))
+                eligible = utility.argsort(descending=True, stable=True)[:count]
+                eligible = torch.cat([anchors, eligible])
+            else:
+                eligible = scores.sum(0).argsort(descending=True, stable=True)[:budget]
+            allowed = torch.zeros(512, dtype=torch.bool, device="cuda")
+            allowed[eligible] = True
+            changed = ~allowed[ids[rows].long()].all(1)
+            scores[:, ~allowed] = -torch.inf
+            chosen = scores.argsort(dim=1, descending=True, stable=True)[:, :22]
+            selected = gate.gather(1, chosen)
+            ids[rows][changed] = chosen[changed].int()
+            weights[rows][changed] = (selected / selected.sum(1, keepdim=True))[changed]
+            # Rerouted rows must also match native FP32 rounding bit for bit.
+            masked = FusedTopKBiasRouter(
+                22, 512, e_score_correction_bias=bias.masked_fill(~allowed, -torch.inf)
+            )
+            reference, _ = masked.select_experts(hidden[rows], logits[rows])
+            assert torch.equal(actual[0][rows], reference)
+        torch.testing.assert_close(actual[1], ids, rtol=0, atol=0)
+        torch.testing.assert_close(actual[0], weights, rtol=2e-6, atol=1e-7)
+        kept = (ids == original[1]).all(1)
+        assert torch.equal(actual[0][kept], original[0][kept])
+        if spans[0][1]:
+            assert not kept.all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("budget", [None, 22])
+def test_nemotron_short_chain_ties_and_padding(budget):
+    # Opposite token preferences give every expert the same aggregate score.
+    # Zero commitment also forces AcceptMoE to keep just the root experts.
+    logits = torch.zeros(3, 512, device="cuda")
+    logits[0, :256] = 1
+    logits[1, 256:] = 1
+    bias = torch.full((512,), -1.0, device="cuda")
+    hidden = torch.empty((3, 4), device="cuda")
+    router = NemotronBudgetRouter(bias, budget, 2)
+    context = _budget_context([0], [2])
+    context.is_padding = torch.tensor([False, False, True], device="cuda")
+    if budget is None:
+        assert context.expert_budget_metadata is not None
+        context.expert_budget_metadata.commitment_weights = torch.tensor(
+            [1.0, 0.0], dtype=torch.float64, device="cuda"
+        )
+    with override_forward_context(context):
+        weights, ids = router.select_experts(hidden, logits)
+    expected = torch.arange(22, device="cuda", dtype=ids.dtype)
+    assert torch.equal(ids[:2], expected.expand(2, -1))
+    assert (ids[2] == -1).all()
+    torch.testing.assert_close(weights[:2], torch.full_like(weights[:2], 1 / 22))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_nemotron_accept_moe_close_demand():
+    # The root anchors 0..21. Each draft swaps out 21 for one new expert in
+    # another block. The entropy budget is two and the two smaller demands
+    # are equal in FP32. Ranking in FP64 must favor 257 over the lower ID 128.
+    logits = torch.full((4, 512), -20.0, device="cuda")
+    logits[:, :21] = 1
+    logits[range(4), [21, 511, 257, 128]] = 1
+    bias = torch.zeros(512, device="cuda")
+    hidden = torch.empty((4, 4), device="cuda")
+    router = NemotronBudgetRouter(bias, None, 4)
+    context = _budget_context([0], [4])
+    assert context.expert_budget_metadata is not None
+    context.expert_budget_metadata.commitment_weights = torch.tensor(
+        [1.0, 1.0, 0.01, 0.01 - 1e-12], device="cuda", dtype=torch.float64
+    )
+    with override_forward_context(context):
+        _, ids = router.select_experts(hidden, logits)
+    expected = torch.arange(22, device="cuda", dtype=ids.dtype).repeat(4, 1)
+    expected[1, -1] = 511
+    expected[2, -1] = 257
+    assert torch.equal(ids, expected)
 
 
 def _reuse_reference(

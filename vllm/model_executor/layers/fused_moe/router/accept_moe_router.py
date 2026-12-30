@@ -38,6 +38,24 @@ def _sum_expert_votes(left_id, left_sum, right_id, right_sum):
 
 
 @triton.jit
+def _eligible_routes(
+    ids, votes, active, k, K: tl.constexpr, E: tl.constexpr, C: tl.constexpr
+):
+    # Sort by expert then position so equal utility is resolved by expert ID.
+    offsets = tl.arange(0, C)
+    candidate_ids = tl.where(active[:, None] & (k[None, :] < K), ids, E)
+    order = tl.sort(candidate_ids.reshape((C,)) * C + offsets)
+    expert = order // C
+    vote = tl.gather(votes.reshape((C,)), order % C, 0)
+    _, total = tl.associative_scan((expert, vote), 0, _sum_expert_votes)
+    last = (offsets == C - 1) | (expert != tl.gather(expert, (offsets + 1) % C, 0))
+    total = tl.where(last & (expert < E), total, 0.0)
+    eligible = _accept_moe_eligible(total, total == -float("inf"), offsets)
+
+    return expert, eligible
+
+
+@triton.jit
 def _accept_moe_block(
     logits_ptr,
     commitment_ptr,
@@ -93,18 +111,7 @@ def _accept_moe_block(
     # A root vote marks the expert as an anchor throughout the segmented sum.
     votes = tl.where(p[:, None] == 0, -float("inf"), probs * alpha[:, None])
     C: tl.constexpr = BLOCK_P * BLOCK_K
-    offsets = tl.arange(0, C)
-    candidate_ids = tl.where(active[:, None] & (k[None, :] < K), ids, E)
-    order = tl.sort(candidate_ids.reshape((C,)) * C + offsets)
-    expert = order // C
-    vote = tl.gather(votes.reshape((C,)), order % C, 0)
-    _, total = tl.associative_scan((expert, vote), 0, _sum_expert_votes)
-    last = (offsets == C - 1) | (expert != tl.gather(expert, (offsets + 1) % C, 0))
-    total = tl.where(last & (expert < E), total, 0.0)
-    eligible = _accept_moe_eligible(total, total == -float("inf"), offsets)
-
-    # Test native membership first so fully eligible rows keep their exact
-    # IDs and weights. Rank only the compact candidate list on the other rows.
+    expert, eligible = _eligible_routes(ids, votes, active, k, K, E, C)
     membership = tl.histogram(tl.where(eligible, expert, BLOCK_E), BLOCK_E)
     allowed = tl.gather(membership, ids.reshape((C,)), 0).reshape((BLOCK_P, BLOCK_K))
     reroute = (
