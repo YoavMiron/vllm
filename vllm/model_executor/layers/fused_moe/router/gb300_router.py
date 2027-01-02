@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GB300 Qwen and Nemotron routing. Standalone PyTorch API and vLLM dispatch helpers."""
+"""GB300 routing dispatch for Qwen, Nemotron and Gemma 4."""
 
 import ctypes as c
 import logging
@@ -119,20 +119,87 @@ def route(logits, *, starts=None, lengths=None, alpha=None, padding=None):
 
 
 @cache
-def _nemotron_launcher(device):
+def _budget_launcher(device, symbol):
     so = Path(__file__).with_name("libgb300_router.so")
     if not so.is_file() or torch.cuda.get_device_capability(device) != (10, 3):
         return None
-    # Existing installations may contain just the Qwen entry points.
-    launch = getattr(c.CDLL(str(so)), "nemotron_route", None)
+    # Older installations may only provide a subset of the entry points.
+    launch = getattr(c.CDLL(str(so)), symbol, None)
     if launch is not None:
-        launch.argtypes = [c.c_void_p] * 8 + [c.c_int] * 4 + [c.c_void_p]
+        num_ints = 5 if symbol.startswith("gemma4_") else 4
+        launch.argtypes = [c.c_void_p] * 8 + [c.c_int] * num_ints + [c.c_void_p]
         launch.restype = c.c_int
-        logger.info("GB300 router enabled: nemotron_route on %s", device)
+        logger.info("GB300 router enabled: %s on %s", symbol, device)
     return launch
 
 
 def try_nemotron(logits, bias, starts, lengths, alpha, budget, positions, padding):
+    if bias.dtype != torch.float32:
+        return None
+    return _try_budget(
+        logits,
+        bias,
+        starts,
+        lengths,
+        alpha,
+        budget,
+        positions,
+        padding,
+        "nemotron_route",
+        512,
+        22,
+        8,
+    )
+
+
+def try_gemma4(
+    logits,
+    scale,
+    starts,
+    lengths,
+    alpha,
+    budget,
+    positions,
+    padding,
+    use_expert_scale=False,
+):
+    if scale.dtype not in (torch.bfloat16, torch.float32):
+        return None
+    symbol = (
+        "gemma4_route_bf16" if scale.dtype == torch.bfloat16 else "gemma4_route_fp32"
+    )
+    return _try_budget(
+        logits,
+        scale,
+        starts,
+        lengths,
+        alpha,
+        budget,
+        positions,
+        padding,
+        symbol,
+        128,
+        8,
+        16,
+        use_expert_scale,
+    )
+
+
+def _try_budget(
+    logits,
+    parameter,
+    starts,
+    lengths,
+    alpha,
+    budget,
+    positions,
+    padding,
+    symbol,
+    experts,
+    top_k,
+    max_positions,
+    use_expert_scale=None,
+):
     """Use a single CUDA launch for both native and verification rows."""
     if (
         os.environ.get(
@@ -143,16 +210,15 @@ def try_nemotron(logits, bias, starts, lengths, alpha, budget, positions, paddin
         or torch.version.hip is not None
         or logits.dtype != torch.float32
         or logits.ndim != 2
-        or logits.shape[1] != 512
-        or not 1 <= logits.shape[0] <= 0x7FFFFFFF // 512
-        or bias.dtype != torch.float32
-        or bias.shape != (512,)
+        or logits.shape[1] != experts
+        or not 1 <= logits.shape[0] <= 0x7FFFFFFF // experts
+        or parameter.shape != (experts,)
         or starts.dtype != torch.int32
         or lengths.dtype != torch.int32
         or starts.ndim != 1
         or lengths.shape != starts.shape
-        or starts.numel() > 0x7FFFFFFF // 8
-        or not 2 <= positions <= 8
+        or starts.numel() > 0x7FFFFFFF // max_positions
+        or not 2 <= positions <= max_positions
         or (
             alpha is not None
             and (alpha.dtype != torch.float64 or alpha.shape != (positions,))
@@ -163,21 +229,21 @@ def try_nemotron(logits, bias, starts, lengths, alpha, budget, positions, paddin
         )
         or any(
             t.device != logits.device or not t.is_contiguous()
-            for t in (logits, bias, starts, lengths, alpha, padding)
+            for t in (logits, parameter, starts, lengths, alpha, padding)
             if t is not None
         )
     ):
         return None
-    launch = _nemotron_launcher(logits.device)
+    launch = _budget_launcher(logits.device, symbol)
     if launch is None:
         return None
     with torch.cuda.device(logits.device):
-        shape = (len(logits), 22)
+        shape = (len(logits), top_k)
         weights = torch.empty(shape, device=logits.device, dtype=torch.float32)
         ids = torch.empty(shape, device=logits.device, dtype=torch.int32)
         err = launch(
             logits.data_ptr(),
-            bias.data_ptr(),
+            parameter.data_ptr(),
             starts.data_ptr(),
             lengths.data_ptr(),
             alpha.data_ptr() if alpha is not None else None,
@@ -188,8 +254,9 @@ def try_nemotron(logits, bias, starts, lengths, alpha, budget, positions, paddin
             starts.numel(),
             budget or 0,
             positions,
+            *((int(use_expert_scale),) if use_expert_scale is not None else ()),
             torch.cuda.current_stream().cuda_stream,
         )
         if err:
-            raise RuntimeError(f"nemotron_route CUDA launch failed with code {err}")
+            raise RuntimeError(f"{symbol} CUDA launch failed with code {err}")
     return weights, ids

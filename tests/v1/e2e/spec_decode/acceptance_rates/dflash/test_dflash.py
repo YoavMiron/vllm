@@ -197,3 +197,40 @@ def test_dflash_correctness(
             f"{context}: acceptance_len {acceptance_len:.3f} is below "
             f"{config.expected_acceptance_len:.3f}; accuracy={accuracy:.3f}"
         )
+
+
+@single_gpu_only
+@pytest.mark.parametrize("scaled", [False, True])
+def test_gemma4_accept_moe_dflash(monkeypatch, vllm_runner, scaled):
+    """Exercise Gemma's custom gate through real DFlash verification."""
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    with vllm_runner(
+        "google/gemma-4-26B-A4B-it",
+        language_model_only=True,
+        dtype="bfloat16",
+        attention_backend="TRITON_ATTN",
+        max_model_len=512,
+        max_num_seqs=2,
+        disable_log_stats=False,
+        speculative_config={
+            "method": "dflash",
+            "model": "z-lab/gemma-4-26B-A4B-it-DFlash",
+            "attention_backend": "FLASH_ATTN",
+            "num_speculative_tokens": 7,
+            "accept_moe_commitment_probs": [0.8, 0.64, 0.51, 0.41, 0.33, 0.26, 0.21],
+            "accept_moe_use_expert_scale": scaled,
+        },
+    ) as runner:
+        llm = runner.llm
+        out = llm.chat(
+            [{"role": "user", "content": "What is the capital of France?"}],
+            SamplingParams(temperature=0, max_tokens=64),
+            use_tqdm=False,
+        )
+        assert "Paris" in out[0].outputs[0].text
+        assert any(
+            m.name == "vllm:spec_decode_num_drafts" and m.value > 0
+            for m in llm.get_metrics()
+        )

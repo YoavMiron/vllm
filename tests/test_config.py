@@ -2666,6 +2666,19 @@ def test_expert_budget_accepts_model_bounds(expert_budget_model_config, budget):
     assert spec.expert_budget == budget
 
 
+@pytest.mark.parametrize("probs", [None, [0.7, 0.5, 0.3]])
+def test_accept_moe_scale_requires_gemma4(expert_budget_model_config, probs):
+    with pytest.raises(ValueError, match="accept_moe_use_expert_scale requires"):
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=expert_budget_model_config,
+            target_parallel_config=ParallelConfig(),
+            accept_moe_commitment_probs=probs,
+            accept_moe_use_expert_scale=True,
+        )
+
+
 @pytest.mark.parametrize("budget", [-1, 0, 7, 257, True, 32.0, "32"])
 def test_expert_budget_rejects_invalid_values(expert_budget_model_config, budget):
     """Budgets must be integers within the target's actual routing bounds."""

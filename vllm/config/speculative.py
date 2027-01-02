@@ -459,8 +459,8 @@ class SpeculativeConfig:
     number in the draft model config if present, otherwise, it is required."""
     expert_budget: int | None = Field(default=None, strict=True, ge=1)
     """Maximum routed experts per sequence and MoE layer during target
-    verification, using MoE-Spec substitution. Requires MTP or LiLiCorr, Model
-    Runner V2, and CUDA. Must lie between the model's per-token top-k and
+    verification, using MoE-Spec substitution. Requires MTP, LiLiCorr or
+    Gemma 4 DFlash, Model Runner V2, and CUDA. Must lie between top-k and
     routed expert count (inclusive); the full count leaves routing unchanged.
     Prefill and drafting are unchanged. A smaller budget approximates the
     target distribution, so speculative decoding is no longer lossless."""
@@ -490,6 +490,10 @@ class SpeculativeConfig:
     accept_moe_beta: float = Field(default=0.5, ge=0, allow_inf_nan=False)
     """Exponent applied to AcceptMoE commitment probabilities (zero gives
     equal weight to every valid position)."""
+
+    accept_moe_use_expert_scale: bool = False
+    """Multiply Gemma 4 AcceptMoE votes by the learned expert output scales.
+    Both modes apply the native scales to final routing weights."""
 
     model: str | None = None
     """The name of the draft model, eagle head, or additional weights, if
@@ -781,7 +785,12 @@ class SpeculativeConfig:
         factors.append(uses_aux_hidden_states)
         if self.accept_moe_commitment_probs is not None:
             factors.append(
-                ("accept_moe", self.accept_moe_commitment_probs, self.accept_moe_beta)
+                (
+                    "accept_moe",
+                    self.accept_moe_commitment_probs,
+                    self.accept_moe_beta,
+                    self.accept_moe_use_expert_scale,
+                )
             )
         if self.has_reuse_gate:
             factors.append(
@@ -1696,6 +1705,7 @@ class SpeculativeConfig:
                     vllm_config.speculative_config
                 )
                 vllm_config.speculative_config.accept_moe_commitment_probs = None
+                vllm_config.speculative_config.accept_moe_use_expert_scale = False
                 vllm_config.speculative_config.reuse_expert_cap = None
                 vllm_config.speculative_config.reuse_expert_cap_by_layer = None
                 vllm_config.speculative_config.expert_budget = None
@@ -1769,6 +1779,20 @@ class SpeculativeConfig:
 
     @model_validator(mode="after")
     def _verify_args(self) -> Self:
+        target = self.target_model_config
+        gemma = (
+            self.has_expert_budget
+            and target is not None
+            and target.hf_text_config.model_type == "gemma4_text"
+            and target.get_num_experts() == 128
+            and target.get_num_experts_per_tok() == 8
+        )
+        if self.accept_moe_use_expert_scale and (
+            not gemma or self.accept_moe_commitment_probs is None
+        ):
+            raise ValueError(
+                "accept_moe_use_expert_scale requires Gemma 4 with AcceptMoE."
+            )
         if self.accept_moe_commitment_probs is not None:
             if (
                 self.has_reuse_gate
@@ -1806,21 +1830,33 @@ class SpeculativeConfig:
                 else "expert_budget"
             )
             if self.method != "mtp" or self.custom_method is not None:
+                from vllm.v1.worker.gpu.spec_decode.dflash.config import (
+                    DFlashSpeculatorConfig,
+                )
                 from vllm.v1.worker.gpu.spec_decode.lilicorr.config import (
                     LiLiCorrSpeculatorConfig,
                 )
 
+                gemma_dflash = (
+                    gemma and type(self.speculator_config) is DFlashSpeculatorConfig
+                )
+                if gemma_dflash and (self.num_speculative_tokens or 0) > 15:
+                    raise ValueError(
+                        "Gemma 4 DFlash expert routing supports up to 15 drafts."
+                    )
                 if (
                     self.has_reuse_gate
                     or self.custom_method is not None
                     or self.method != "dflash"
-                    or not isinstance(self.speculator_config, LiLiCorrSpeculatorConfig)
+                    or not (
+                        gemma_dflash
+                        or isinstance(self.speculator_config, LiLiCorrSpeculatorConfig)
+                    )
                 ):
                     raise ValueError(
                         f"{selector} requires native MTP or, for MoE-Spec and "
-                        "AcceptMoE, a LiLiCorr draft checkpoint."
+                        "AcceptMoE, LiLiCorr or Gemma 4 with DFlash."
                     )
-            target = self.target_model_config
             if target is None or target.get_num_experts() == 0:
                 raise ValueError(f"{selector} requires a target with routed experts.")
             top_k = target.get_num_experts_per_tok()

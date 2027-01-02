@@ -31,13 +31,14 @@ The custom router is built separately in either case.
 ## Build the optimized router on GB300
 
 Run at the repository root. The native translation unit includes the
-Qwen AcceptMoE source. The second translation unit exports `nemotron_route`.
+Qwen AcceptMoE source. The same library supports Gemma 4 and Nemotron.
 Keep the default CUDA math settings.
 
 ```bash
 router_dir=vllm/model_executor/layers/fused_moe/router
 nvcc -std=c++17 -O3 -arch=sm_103 --shared -Xcompiler=-fPIC \
     csrc/moe/gb300_router/native-control/native.cu \
+    csrc/moe/gb300_router/gemma4.cu \
     csrc/moe/gb300_router/nemotron.cu -o "$router_dir/libgb300_router.so"
 .venv/bin/python - <<'PY'
 import ctypes

@@ -88,8 +88,8 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
 
 The optional `expert_budget` and `expert_budget_by_layer` settings implement the substitution method from
 [MoE-Spec](https://arxiv.org/abs/2602.16052) during **target verification only**.
-Use CUDA with Model Runner V2. Supported combinations include native MTP
-and Nemotron Super with LiLiCorr.
+Use CUDA with Model Runner V2. Supported combinations include native MTP,
+Nemotron Super with LiLiCorr, and Gemma 4 26B-A4B with DFlash.
 
 ```bash
 VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.5-35B-A3B \
@@ -252,6 +252,48 @@ Prefill, ordinary decode, draft layers, and shared experts use their usual paths
 Choose one of AcceptMoE, S²-MoE, and MoE-Spec per engine. Constraining verification can
 change generated output. This implementation covers full residency.
 
+### Gemma 4 26B-A4B with DFlash
+
+See [Serve Gemma with AcceptMoE](gemma4_accept_moe.md) for the portable
+launcher, checkpoint revisions and optimized kernel build.
+
+Use `google/gemma-4-26B-A4B-it` with `z-lab/gemma-4-26B-A4B-it-DFlash`.
+The draft model proposes up to 15 tokens. Only the 30 target MoE layers use
+the policy. Each selects eight of 128 experts per token. Gemma applies each
+expert's learned scale **after** normalizing the selected eight weights.
+Neither mode renormalizes the scaled outputs. The parallel dense MLP is unchanged.
+
+- **MoE-Spec** ranks experts by summed full-softmax probabilities. Set
+  `expert_budget` from 8 to 128. A budget of 128 restores native routing.
+  Per-layer overrides use indices 0 through 29.
+- **AcceptMoE** always anchors the root's eight experts. By default
+  (`accept_moe_use_expert_scale=false`), only the full-softmax probabilities
+  and commitment weights determine the remaining demand. Setting the flag to
+  `true` multiplies each expert's demand by its learned scale before computing
+  both entropy and rank. Both variants rank the eligible experts for each
+  token using the original logits and apply the native output scales once.
+
+Choose one of these configurations. The seven-position profile matches the
+portable launcher. Recalibrate for different workloads or draft lengths.
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1
+target=google/gemma-4-26B-A4B-it
+draft=z-lab/gemma-4-26B-A4B-it-DFlash
+common='{"method":"dflash","model":"'"$draft"'","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic"'
+moespec="$common"',"expert_budget":20,"expert_budget_by_layer":{"1":12,"2":128}}'
+votes="$common"',"accept_moe_commitment_probs":[0.6260,0.3976,0.2664,0.1890,0.1407,0.1054,0.0786]'
+accept="$votes"',"accept_moe_use_expert_scale":false}'
+accept_scaled="$votes"',"accept_moe_use_expert_scale":true}'
+
+vllm serve "$target" --language-model-only --dtype bfloat16 \
+    --attention-backend TRITON_ATTN --tensor-parallel-size 1 \
+    --speculative-config "$accept_scaled"
+```
+
+Use `"$accept"` or `"$moespec"` in the last argument to switch policies.
+For a native comparison use `"$common}"`. Keep expert parallelism disabled.
+
 ### Nemotron 3.5 Super VL with MTP or LiLiCorr
 
 See [Serve Nemotron with AcceptMoE](nemotron_accept_moe.md) for installation,
@@ -294,7 +336,7 @@ S²-MoE is unsupported on this gate.
 
 ### Optional GB300 routing kernels
 
-One CUDA library provides Qwen and Nemotron kernels on SM 10.3. Build it
+One CUDA library provides Qwen, Gemma 4 and Nemotron kernels on SM 10.3. Build it
 from the repository root with CUDA 13.2 and a C++17 host compiler. This command installs it into an editable
 checkout. For a wheel overlay, point `router_dir` at the same package
 directory in the patched runtime.
@@ -303,8 +345,33 @@ directory in the patched runtime.
 router_dir=vllm/model_executor/layers/fused_moe/router
 nvcc -std=c++17 -O3 -arch=sm_103 --shared -Xcompiler=-fPIC \
     csrc/moe/gb300_router/native-control/native.cu \
+    csrc/moe/gb300_router/gemma4.cu \
     csrc/moe/gb300_router/nemotron.cu -o "$router_dir/libgb300_router.so"
 ```
+
+For **Gemma 4**, a single launch handles mixed native and verification
+rows for chains of up to 15 drafts, with FP32 logits and BF16 or FP32
+expert scales. Look for `GB300 router enabled: gemma4_route_bf16` or
+`gemma4_route_fp32` in the worker log. Set `ACCEPT_MOE_FUSED=0` or
+`MOE_SPEC_FUSED=0` before startup to use the corresponding Triton path.
+The fallback masks ineligible logits and then runs Gemma's native router.
+
+Both Gemma AcceptMoE variants use one CUDA block per request. Each warp
+selects one token's eight experts. A packed-key comparison uses the
+original logit bits to resolve any collision that could affect the top
+eight. The kernel bounds the FP64 voting and entropy calculation with
+outward-rounded intervals, computing possible ranks in parallel with
+entropy. It accepts a shortlist only when the bounds determine the entire
+set. Otherwise it evaluates that request in FP64 within the same launch.
+Close cutoff votes can therefore take longer. Keep the default CUDA math
+flags when building the library. Both paths apply the original Gemma
+weight normalization and learned output scales.
+
+Run `benchmarks/kernels/benchmark_gemma4_routing.py` with the patched
+Python environment on GB300 to compare native routing, MoE-Spec and both
+AcceptMoE variants. It checks IDs and weights against the Triton path
+and reports median microseconds per layer under CUDA graph replay on
+synthetic logits. It excludes the gate projection and expert execution.
 
 For **Nemotron**, the fused kernel handles both policies with contiguous
 FP32 logits and bias, int32 IDs, and up to seven draft tokens. It uses
